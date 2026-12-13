@@ -50,6 +50,7 @@ class ArmSpec:
     tool_xyz: tuple[float, float, float] = (0.0, 0.0, 0.10)
     tool_rpy: tuple[float, float, float] = (0.0, 0.0, 0.0)
     base_xyz: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    base_rpy: tuple[float, float, float] = (0.0, 0.0, 0.0)  # where the arm base sits in the world
     gripper: Optional[GripperSpec] = field(default_factory=GripperSpec)
     home: Optional[list[float]] = None
     link_radius: float = 0.025
@@ -73,6 +74,19 @@ class ArmSpec:
     @property
     def max_vel(self) -> np.ndarray:
         return np.array([j.max_vel for j in self.joints])
+
+    def base_T(self) -> np.ndarray:
+        return _make_T(np.array(self.base_xyz, float), np.array(self.base_rpy, float))
+
+    def placed(self, xyz=(0.0, 0.0, 0.0), yaw: float = 0.0, name: Optional[str] = None) -> "ArmSpec":
+        """Copy of this arm with its base moved to xyz and turned by yaw (radians)."""
+        import copy
+        s = copy.deepcopy(self)
+        s.base_xyz = tuple(float(x) for x in xyz)
+        s.base_rpy = (0.0, 0.0, float(yaw))
+        if name:
+            s.name = name
+        return s
 
     def home_q(self) -> np.ndarray:
         if self.home is not None:

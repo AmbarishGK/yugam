@@ -59,6 +59,9 @@ class Robot:
     def tool_pose(self) -> np.ndarray:
         return self.kin.fk(self.joints())
 
+    def link_points(self) -> np.ndarray:
+        return self.kin.link_points(self.joints())
+
     def state(self) -> dict:
         q = self.joints()
         T = self.kin.fk(q)
@@ -74,27 +77,59 @@ class Robot:
         }
 
     # -------------------------------------------------------------- motion
-    def move_joints(self, q_target, speed: float = 1.0) -> MoveResult:
+    def move_joints(self, q_target, speed: float = 1.0, planned: bool = False) -> MoveResult:
+        """Joint move. A direct command (planned=False) must stay under the guard's max joint jump.
+        A move planned by the harness itself (IK target) may be longer: it is cut into pieces under
+        the jump limit and every piece is checked by the guard before anything moves."""
         q0 = self.joints()
         q1 = np.asarray(q_target, dtype=float)
         if q1.shape != (self.dof,):
             return MoveResult(False, f"expected {self.dof} joint values, got {q1.size}")
-        v = self.guard.check_path(q0, q1)
-        if not v.ok:
-            return MoveResult(False, "blocked by safety guard", v.reasons, self.kin.tcp(q0).tolist())
-        dur = v.duration / max(min(speed, 1.0), 0.05)
+        n = 1
+        if planned:
+            n = max(int(np.ceil(np.max(np.abs(q1 - q0)) / (self.guard.cfg.max_joint_jump_rad * 0.9))), 1)
+        pts = [q0 + (q1 - q0) * k / n for k in range(n + 1)]
+        durs = []
+        for a, b in zip(pts[:-1], pts[1:]):
+            v = self.guard.check_path(a, b)
+            if not v.ok:
+                return MoveResult(False, "blocked by safety guard", v.reasons, self.kin.tcp(q0).tolist())
+            durs.append(v.duration)
+        dur = sum(durs) / max(min(speed, 1.0), 0.05)
         self.backend.follow_joint_path(_smooth_path(q0, q1, dur, self.dt), self.dt)
         return MoveResult(True, "moved", tool_pos=self.kin.tcp(self.joints()).tolist())
 
-    def move_to(self, pos, approach=DOWN, speed: float = 1.0) -> MoveResult:
+    def move_to(self, pos, approach=DOWN, speed: float = 1.0, finger_axis=None) -> MoveResult:
         """Joint space move to a tool position. approach=None means any orientation."""
-        r = self.kin.ik(pos, approach=approach, q0=self.joints())
+        q_now = self.joints()
+        r = self.kin.ik(pos, approach=approach, q0=q_now, finger_axis=finger_axis)
         if not r.success:
             return MoveResult(False, f"no IK solution for {np.round(pos, 3).tolist()} "
                                      f"(closest error {r.pos_err * 100:.1f} cm); target may be out of reach")
-        return self.move_joints(r.q, speed)
+        q = self._closest_equivalent(r.q, q_now, finger_axis is not None or approach is not None)
+        return self.move_joints(q, speed, planned=True)
 
-    def move_linear(self, pos, approach=DOWN, step: float = 0.02, speed: float = 0.6) -> MoveResult:
+    def _closest_equivalent(self, q, q_now, symmetric_gripper: bool):
+        """A two finger gripper turned 180 deg about its own axis grips the same way. If the last joint
+        rolls about the tool axis, try q_last +- 180 deg and keep the one closest to where we are."""
+        q = np.asarray(q, float).copy()
+        if not symmetric_gripper or self.spec.gripper is None:
+            return q
+        last = self.spec.joints[-1]
+        if abs(abs(float(np.dot(np.asarray(last.axis, float), [0, 0, 1]))) - 1) > 1e-6 or \
+                np.linalg.norm(self.spec.tool_xyz[:2]) > 1e-6 or np.linalg.norm(self.spec.tool_rpy[:2]) > 1e-6:
+            return q
+        best = q
+        for d in (np.pi, -np.pi):
+            c = q.copy()
+            c[-1] += d
+            if self.spec.lower[-1] <= c[-1] <= self.spec.upper[-1] and \
+                    np.max(np.abs(c - q_now)) < np.max(np.abs(best - q_now)):
+                best = c
+        return best
+
+    def move_linear(self, pos, approach=DOWN, step: float = 0.02, speed: float = 0.6,
+                    finger_axis=None) -> MoveResult:
         """Straight line tool move (used for approach and lift). Every waypoint is IK + guard checked."""
         q = self.joints()
         p0 = self.kin.tcp(q)
@@ -102,7 +137,8 @@ class Robot:
         n = max(int(np.ceil(np.linalg.norm(p1 - p0) / step)), 1)
         waypoints = [q]
         for s in np.linspace(0, 1, n + 1)[1:]:
-            r = self.kin.ik(p0 + s * (p1 - p0), approach=approach, q0=waypoints[-1], restarts=0)
+            r = self.kin.ik(p0 + s * (p1 - p0), approach=approach, q0=waypoints[-1], restarts=0,
+                            finger_axis=finger_axis)
             if not r.success:
                 return MoveResult(False, f"straight line path leaves the reachable space at "
                                          f"{np.round(p0 + s * (p1 - p0), 3).tolist()}")

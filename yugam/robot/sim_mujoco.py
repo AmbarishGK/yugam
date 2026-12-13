@@ -1,16 +1,23 @@
-"""MuJoCo simulation backend.
+"""MuJoCo simulation backend (one arm or several arms in one scene).
 
-The MJCF model is generated from the ArmSpec, so any preset (arm3..arm7) or
+The MJCF model is generated from ArmSpecs, so any preset (arm3..arm7) or
 any serial URDF arm gets a working sim with a table, colored cubes, trays,
-an overhead RGB-D camera, a front camera and a wrist camera.
+an overhead RGB-D camera, a front camera and a wrist camera per arm.
+
+    world = MujocoWorld([("a_", spec_a), ("b_", spec_b)], scene)
+    arm_a, arm_b = world.arm("a_"), world.arm("b_")   # each is an ArmBackend
+
+MujocoArm(spec, scene) is the one arm shortcut (names have no prefix).
 
 Notes
 * Rendering is offscreen. On a headless Linux box set MUJOCO_GL=egl.
 * "assist_grasp" (on by default) welds the cube to the gripper once the
-  fingers close around it. This keeps demos reliable. Turn it off to test
-  pure friction grasps.
+  fingers close around it. This keeps demos reliable (and makes handovers
+  possible with simple grippers). Turn it off to test pure friction grasps.
 * "chaos_drop" makes a held cube slip on the next move with some
   probability. Use it to show that the agent notices failure and retries.
+* Arm links collide with objects but not with the table or each other.
+  The SafetyGuard keeps arms off the table and away from each other.
 """
 from __future__ import annotations
 
@@ -55,6 +62,14 @@ class TraySpec:
 
 
 @dataclass
+class CameraSpec:
+    name: str
+    pos: tuple[float, float, float]
+    xyaxes: tuple[float, ...]
+    fovy: float = 50.0
+
+
+@dataclass
 class SceneConfig:
     objects: list[ObjectSpec] = field(default_factory=lambda: [
         ObjectSpec("red_cube", "red"), ObjectSpec("green_cube", "green"), ObjectSpec("yellow_cube", "yellow")])
@@ -62,7 +77,28 @@ class SceneConfig:
         TraySpec("blue_tray", "blue", (0.24, 0.27)), TraySpec("purple_tray", "purple", (0.24, -0.27))])
     object_region: tuple[tuple[float, float], tuple[float, float]] = ((0.27, 0.47), (-0.17, 0.17))
     keep_out: list[Box] = field(default_factory=list)
+    table_center: tuple[float, float] = (0.25, 0.0)
+    table_half: tuple[float, float] = (0.55, 0.6)
+    cameras: list[CameraSpec] = field(default_factory=lambda: [
+        CameraSpec("overhead", (0.3, 0, 1.05), (0, -1, 0, 1, 0, 0), 50),
+        CameraSpec("front", (1.15, 0.0, 0.65), (0, 1, 0, -0.45, 0, 0.89), 50),
+        CameraSpec("side", (0.3, -1.0, 0.55), (1, 0, 0, 0, 0.45, 0.89), 55)])
     seed: int = 0
+
+
+def handover_scene(seed: int = 0, gap: float = 0.75) -> SceneConfig:
+    """Two arms facing each other: arm A at x=0, arm B at x=gap (turned 180 deg).
+    Cubes start near arm A; the blue tray is only reachable by arm B."""
+    mid = gap / 2
+    return SceneConfig(
+        objects=[ObjectSpec("red_cube", "red"), ObjectSpec("green_cube", "green")],
+        trays=[TraySpec("blue_tray", "blue", (gap - 0.22, 0.24)), TraySpec("purple_tray", "purple", (0.22, -0.26))],
+        object_region=((0.2, 0.3), (-0.12, 0.14)),
+        table_center=(mid, 0.0), table_half=(mid + 0.3, 0.6),
+        cameras=[CameraSpec("overhead", (mid, 0, 1.25), (0, -1, 0, 1, 0, 0), 55),
+                 CameraSpec("front", (mid, -1.25, 0.7), (1, 0, 0, 0, 0.45, 0.89), 50),
+                 CameraSpec("side", (mid + 1.2, 0.9, 0.7), (-0.6, 0.8, 0, -0.35, -0.26, 0.9), 50)],
+        seed=seed)
 
 
 def _quat_from_R(R) -> np.ndarray:
@@ -75,112 +111,122 @@ def _fmt(v) -> str:
     return " ".join(f"{x:.6g}" for x in v)
 
 
-def build_mjcf(spec: ArmSpec, scene: SceneConfig, rng: np.random.Generator) -> tuple[str, dict]:
-    """Returns (xml, object start positions)."""
+def _arm_xml(p: str, spec: ArmSpec) -> list[str]:
+    """Nested body XML for one arm. p is the name prefix ('' or 'a_')."""
     r = spec.link_radius
     g = spec.gripper
     body_xml = []
-    indent = "    "
-
-    def open_body(i, j):
-        pos = np.array(j.origin_xyz) + (np.array(spec.base_xyz) if i == 0 else 0)
-        quat = _quat_from_R(_rpy_to_rot(j.origin_rpy))
-        ax = np.array(j.axis) / np.linalg.norm(j.axis)
-        nxt = spec.joints[i + 1].origin_xyz if i + 1 < spec.dof else None
-        lines = [f'<body name="link{i}" pos="{_fmt(pos)}" quat="{_fmt(quat)}" gravcomp="1">',
-                 f'  <joint name="{j.name}" axis="{_fmt(ax)}" range="{j.lower:.5f} {j.upper:.5f}" damping="2" armature="0.02"/>']
-        if nxt is not None and np.linalg.norm(nxt) > 1e-6:
-            lines.append(f'  <geom type="capsule" size="{r * (0.95 ** i):.4f}" fromto="0 0 0 {_fmt(nxt)}" '
-                         f'rgba="0.82 0.82 0.85 1" mass="{0.4 * 0.85 ** i:.3f}" contype="2" conaffinity="0"/>')
-        else:
-            lines.append(f'  <geom type="sphere" size="{r * 0.9:.4f}" rgba="0.82 0.82 0.85 1" mass="0.1" contype="2" conaffinity="0"/>')
-        return lines
-
+    ind0 = "    "
+    T_base = spec.base_T()
+    base_h = spec.joints[0].origin_xyz[2]
+    bpos = T_base[:3, 3] + np.array([0, 0, base_h / 2])
+    body_xml.append(f'    <geom name="{p}pedestal" type="cylinder" pos="{_fmt(bpos)}" size="0.05 {base_h / 2:.4f}" '
+                    f'rgba="0.3 0.3 0.35 1" contype="0" conaffinity="0"/>')
     depth = 0
     for i, j in enumerate(spec.joints):
-        for ln in open_body(i, j):
-            body_xml.append(indent * (depth + 2) + ln)
+        T0 = np.eye(4)
+        T0[:3, :3] = _rpy_to_rot(j.origin_rpy)
+        T0[:3, 3] = j.origin_xyz
+        if i == 0:
+            T0 = T_base @ T0
+        quat = _quat_from_R(T0[:3, :3])
+        ax = np.array(j.axis) / np.linalg.norm(j.axis)
+        nxt = spec.joints[i + 1].origin_xyz if i + 1 < spec.dof else None
+        ind = ind0 * (depth + 1)
+        body_xml.append(ind + f'<body name="{p}link{i}" pos="{_fmt(T0[:3, 3])}" quat="{_fmt(quat)}" gravcomp="1">')
+        body_xml.append(ind + f'  <joint name="{p}{j.name}" axis="{_fmt(ax)}" range="{j.lower:.5f} {j.upper:.5f}" '
+                              f'damping="2" armature="0.02"/>')
+        if nxt is not None and np.linalg.norm(nxt) > 1e-6:
+            body_xml.append(ind + f'  <geom type="capsule" size="{r * (0.95 ** i):.4f}" fromto="0 0 0 {_fmt(nxt)}" '
+                                  f'rgba="0.82 0.82 0.85 1" mass="{0.4 * 0.85 ** i:.3f}" contype="2" conaffinity="0"/>')
+        else:
+            body_xml.append(ind + f'  <geom type="sphere" size="{r * 0.9:.4f}" rgba="0.82 0.82 0.85 1" mass="0.1" '
+                                  f'contype="2" conaffinity="0"/>')
         depth += 1
 
-    # tool / gripper
+    ind = ind0 * (depth + 1)
     tq = _quat_from_R(_rpy_to_rot(spec.tool_rpy))
     tool_xyz = np.array(spec.tool_xyz)
-    ind = indent * (depth + 2)
-    # forearm or wrist stub from last joint to the palm
     fl = g.finger_length if g else 0.0
     palm_z = -fl - 0.012
-    palm_world = tool_xyz + _rpy_to_rot(spec.tool_rpy) @ np.array([0, 0, palm_z])
-    if np.linalg.norm(palm_world) > 0.01:
-        body_xml.append(ind + f'<geom type="capsule" size="{r * 0.7:.4f}" fromto="0 0 0 {_fmt(palm_world)}" '
+    palm_local = tool_xyz + _rpy_to_rot(spec.tool_rpy) @ np.array([0, 0, palm_z])
+    if np.linalg.norm(palm_local) > 0.01:
+        body_xml.append(ind + f'<geom type="capsule" size="{r * 0.7:.4f}" fromto="0 0 0 {_fmt(palm_local)}" '
                               f'rgba="0.82 0.82 0.85 1" mass="0.1" contype="2" conaffinity="0"/>')
-    body_xml.append(ind + f'<body name="tool" pos="{_fmt(tool_xyz)}" quat="{_fmt(tq)}" gravcomp="1">')
-    t = ind + indent
-    body_xml.append(t + '<site name="tcp" size="0.006" rgba="1 0 1 0.6"/>')
-    body_xml.append(t + '<camera name="wrist" pos="0 -0.045 %.4f" xyaxes="1 0 0 0 -1 0" fovy="70"/>' % (palm_z - 0.01))
+    body_xml.append(ind + f'<body name="{p}tool" pos="{_fmt(tool_xyz)}" quat="{_fmt(tq)}" gravcomp="1">')
+    t = ind + ind0
+    body_xml.append(t + f'<site name="{p}tcp" size="0.006" rgba="1 0 1 0.6"/>')
+    body_xml.append(t + f'<camera name="{p}wrist" pos="0 -0.045 {palm_z - 0.01:.4f}" xyaxes="1 0 0 0 -1 0" fovy="70"/>')
     if g:
-        body_xml.append(t + f'<geom name="palm" type="box" size="0.018 {g.max_width / 2 + 0.012:.4f} 0.012" '
+        body_xml.append(t + f'<geom name="{p}palm" type="box" size="0.018 {g.max_width / 2 + 0.012:.4f} 0.012" '
                             f'pos="0 0 {palm_z:.4f}" rgba="0.25 0.25 0.28 1" mass="0.1" contype="2" conaffinity="0"/>')
         for side, sgn in (("left", 1), ("right", -1)):
-            body_xml.append(t + f'<body name="finger_{side}" pos="0 0 {-fl / 2:.4f}" gravcomp="1">')
-            body_xml.append(t + indent + f'<joint name="finger_{side}" type="slide" axis="0 {sgn} 0" '
-                                         f'range="0 {g.max_width / 2:.4f}" damping="5" armature="0.01"/>')
-            body_xml.append(t + indent + f'<geom name="finger_{side}" type="box" size="0.012 0.006 {fl / 2:.4f}" '
-                                         f'pos="0 {sgn * 0.006:.4f} 0" rgba="0.2 0.2 0.22 1" mass="0.03" '
-                                         f'friction="2 0.05 0.001" condim="4" contype="2" conaffinity="0"/>')
+            body_xml.append(t + f'<body name="{p}finger_{side}" pos="0 0 {-fl / 2:.4f}" gravcomp="1">')
+            body_xml.append(t + ind0 + f'<joint name="{p}finger_{side}" type="slide" axis="0 {sgn} 0" '
+                                       f'range="0 {g.max_width / 2:.4f}" damping="5" armature="0.01"/>')
+            body_xml.append(t + ind0 + f'<geom name="{p}finger_{side}" type="box" size="0.012 0.006 {fl / 2:.4f}" '
+                                       f'pos="0 {sgn * 0.006:.4f} 0" rgba="0.2 0.2 0.22 1" mass="0.03" '
+                                       f'friction="2 0.05 0.001" condim="4" contype="2" conaffinity="0"/>')
             body_xml.append(t + '</body>')
     body_xml.append(ind + '</body>')
     for d in range(depth, 0, -1):
-        body_xml.append(indent * (d + 1) + '</body>')
+        body_xml.append(ind0 * d + '</body>')
+    return body_xml
 
-    # objects: random non overlapping positions
+
+def build_mjcf(arms: list[tuple[str, ArmSpec]], scene: SceneConfig, rng: np.random.Generator) -> tuple[str, dict]:
+    """Returns (xml, object start positions)."""
+    body_xml: list[str] = []
+    for p, spec in arms:
+        body_xml += _arm_xml(p, spec)
+
     placed: dict[str, np.ndarray] = {}
     tray_xy = [np.array(tr.pos) for tr in scene.trays]
     (x0, x1), (y0, y1) = scene.object_region
     obj_xml = []
     for o in scene.objects:
         if o.pos is not None:
-            p = np.array(o.pos)
+            pxy = np.array(o.pos)
         else:
             for _ in range(500):
-                p = np.array([rng.uniform(x0, x1), rng.uniform(y0, y1)])
-                if all(np.linalg.norm(p - q) > 0.09 for q in placed.values()) and \
-                        all(np.linalg.norm(p - q) > 0.11 for q in tray_xy):
+                pxy = np.array([rng.uniform(x0, x1), rng.uniform(y0, y1)])
+                if all(np.linalg.norm(pxy - q) > 0.09 for q in placed.values()) and \
+                        all(np.linalg.norm(pxy - q) > 0.11 for q in tray_xy):
                     break
-        placed[o.name] = p
-        rgb = COLORS[o.color]
+        placed[o.name] = pxy
         yaw = rng.uniform(-0.6, 0.6)
-        obj_xml.append(f'    <body name="{o.name}" pos="{p[0]:.4f} {p[1]:.4f} {o.half + 0.001:.4f}" '
+        obj_xml.append(f'    <body name="{o.name}" pos="{pxy[0]:.4f} {pxy[1]:.4f} {o.half + 0.001:.4f}" '
                        f'euler="0 0 {yaw:.3f}">\n      <freejoint name="{o.name}"/>\n'
                        f'      <geom name="{o.name}" type="box" size="{o.half} {o.half} {o.half}" '
-                       f'rgba="{_fmt(rgb)} 1" mass="0.05" friction="1.5 0.05 0.001" condim="4" contype="1" conaffinity="3"/>\n    </body>')
-    tray_xml = []
-    for tr in scene.trays:
-        rgb = COLORS[tr.color]
-        tray_xml.append(f'    <geom name="{tr.name}" type="box" pos="{tr.pos[0]} {tr.pos[1]} 0.002" '
-                        f'size="{tr.half} {tr.half} 0.002" rgba="{_fmt(rgb)} 1" contype="1" conaffinity="1"/>')
+                       f'rgba="{_fmt(COLORS[o.color])} 1" mass="0.05" friction="1.5 0.05 0.001" condim="4" '
+                       f'contype="1" conaffinity="3"/>\n    </body>')
+    tray_xml = [f'    <geom name="{tr.name}" type="box" pos="{tr.pos[0]} {tr.pos[1]} 0.002" '
+                f'size="{tr.half} {tr.half} 0.002" rgba="{_fmt(COLORS[tr.color])} 1"/>' for tr in scene.trays]
     zone_xml = []
     for z in scene.keep_out:
         c = (np.array(z.lo) + np.array(z.hi)) / 2
         h = (np.array(z.hi) - np.array(z.lo)) / 2
         zone_xml.append(f'    <geom name="zone_{z.name}" type="box" pos="{_fmt(c)}" size="{_fmt(h)}" '
                         f'rgba="1 0 0 0.15" contype="0" conaffinity="0"/>')
+    cam_xml = [f'    <camera name="{c.name}" pos="{_fmt(c.pos)}" xyaxes="{_fmt(c.xyaxes)}" fovy="{c.fovy}"/>'
+               for c in scene.cameras]
 
-    acts = []
-    for j in spec.joints:
-        acts.append(f'    <position name="act_{j.name}" joint="{j.name}" kp="300" kv="25" '
-                    f'ctrlrange="{j.lower:.5f} {j.upper:.5f}"/>')
-    if g:
-        for side in ("left", "right"):
-            acts.append(f'    <position name="act_finger_{side}" joint="finger_{side}" kp="60" kv="4" '
-                        f'ctrlrange="0 {g.max_width / 2:.4f}" forcerange="-15 15"/>')
-    welds = []
-    if g:
-        for o in scene.objects:
-            welds.append(f'    <weld name="grasp_{o.name}" body1="tool" body2="{o.name}" active="false" '
-                         f'solref="0.01 1"/>')
+    acts, welds = [], []
+    for p, spec in arms:
+        for j in spec.joints:
+            acts.append(f'    <position name="{p}act_{j.name}" joint="{p}{j.name}" kp="300" kv="25" '
+                        f'ctrlrange="{j.lower:.5f} {j.upper:.5f}"/>')
+        if spec.gripper:
+            for side in ("left", "right"):
+                acts.append(f'    <position name="{p}act_finger_{side}" joint="{p}finger_{side}" kp="60" kv="4" '
+                            f'ctrlrange="0 {spec.gripper.max_width / 2:.4f}" forcerange="-15 15"/>')
+            for o in scene.objects:
+                welds.append(f'    <weld name="{p}grasp_{o.name}" body1="{p}tool" body2="{o.name}" active="false" '
+                             f'solref="0.01 1"/>')
 
-    base_h = spec.joints[0].origin_xyz[2] + spec.base_xyz[2]
-    xml = f"""<mujoco model="yugam_{spec.name}">
+    tc, th = scene.table_center, scene.table_half
+    nl = "\n"
+    xml = f"""<mujoco model="yugam">
   <compiler angle="radian" autolimits="true"/>
   <option timestep="0.002" integrator="implicitfast" cone="elliptic" impratio="10"/>
   <visual>
@@ -195,40 +241,36 @@ def build_mjcf(spec: ArmSpec, scene: SceneConfig, rng: np.random.Generator) -> t
   <worldbody>
     <light pos="0.3 0 1.6" dir="0.2 0.1 -1" directional="true" diffuse="0.45 0.45 0.45" specular="0.1 0.1 0.1"/>
     <geom name="floor" type="plane" size="3 3 0.1" pos="0 0 -0.75" rgba="0.3 0.3 0.32 1"/>
-    <geom name="table" type="box" pos="0.25 0 -0.02" size="0.55 0.6 0.02" material="table"/>
-    <geom name="pedestal" type="cylinder" pos="{spec.base_xyz[0]} {spec.base_xyz[1]} {base_h / 2:.4f}" size="0.05 {base_h / 2:.4f}" rgba="0.3 0.3 0.35 1"/>
-    <camera name="overhead" pos="0.3 0 1.05" xyaxes="0 -1 0 1 0 0" fovy="50"/>
-    <camera name="front" pos="1.15 0.0 0.65" xyaxes="0 1 0 -0.45 0 0.89" fovy="50"/>
-    <camera name="side" pos="0.3 -1.0 0.55" xyaxes="1 0 0 0 0.45 0.89" fovy="55"/>
-{chr(10).join(tray_xml)}
-{chr(10).join(zone_xml)}
-{chr(10).join(body_xml)}
-{chr(10).join(obj_xml)}
+    <geom name="table" type="box" pos="{tc[0]} {tc[1]} -0.02" size="{th[0]} {th[1]} 0.02" material="table"/>
+{nl.join(cam_xml)}
+{nl.join(tray_xml)}
+{nl.join(zone_xml)}
+{nl.join(body_xml)}
+{nl.join(obj_xml)}
   </worldbody>
   <actuator>
-{chr(10).join(acts)}
+{nl.join(acts)}
   </actuator>
   <equality>
-{chr(10).join(welds)}
+{nl.join(welds)}
   </equality>
 </mujoco>"""
     return xml, placed
 
 
-class MujocoArm(ArmBackend):
-    def __init__(self, spec: ArmSpec, scene: Optional[SceneConfig] = None, *, assist_grasp: bool = True,
-                 chaos_drop: float = 0.0, cam_size=(640, 480), record_camera: Optional[str] = "front",
-                 record_every: float = 0.08, record_size=(480, 360)):
-        self.spec = spec
+class MujocoWorld:
+    """Shared MuJoCo model + data for one or more arms."""
+
+    def __init__(self, arms: list[tuple[str, ArmSpec]], scene: Optional[SceneConfig] = None, *,
+                 assist_grasp: bool = True, chaos_drop: float = 0.0, cam_size=(640, 480),
+                 record_camera: Optional[str] = "front", record_every: float = 0.08, record_size=(480, 360)):
         self.scene = scene or SceneConfig()
         self.rng = np.random.default_rng(self.scene.seed)
-        self.xml, self.start_xy = build_mjcf(spec, self.scene, self.rng)
+        self.xml, self.start_xy = build_mjcf(arms, self.scene, self.rng)
         self.model = mujoco.MjModel.from_xml_string(self.xml)
         self.data = mujoco.MjData(self.model)
         self.assist_grasp = assist_grasp
         self.chaos_drop = chaos_drop
-        self._held: Optional[str] = None
-        self._drop_pending = False
         self.cam_size = cam_size
         self._renderers: dict = {}
         self.frames: list[np.ndarray] = []
@@ -236,41 +278,25 @@ class MujocoArm(ArmBackend):
         self.record_every = record_every
         self.record_size = record_size
         self._since_frame = 1e9
-        self.sim_time_moving = 0.0
-
-        m = self.model
-        self.jids = [m.joint(j.name).id for j in spec.joints]
-        self.qadr = [m.jnt_qposadr[i] for i in self.jids]
-        self.dadr = [m.jnt_dofadr[i] for i in self.jids]
-        self.aids = [m.actuator(f"act_{j.name}").id for j in spec.joints]
-        self.has_gripper = spec.gripper is not None
-        if self.has_gripper:
-            self.finger_q = [m.jnt_qposadr[m.joint(f"finger_{s}").id] for s in ("left", "right")]
-            self.finger_a = [m.actuator(f"act_finger_{s}").id for s in ("left", "right")]
-        self.tool_bid = m.body("tool").id
         self.obj_names = [o.name for o in self.scene.objects]
-        self.weld_ids = {o: m.equality(f"grasp_{o}").id for o in self.obj_names} if self.has_gripper else {}
+        self.arms: dict[str, "MujocoArm"] = {}
+        for p, spec in arms:
+            self.arms[p] = MujocoArm(spec, world=self, prefix=p)
         self.reset()
 
-    # ------------------------------------------------------------ basics
+    def arm(self, prefix: str) -> "MujocoArm":
+        return self.arms[prefix]
+
     def reset(self):
         mujoco.mj_resetData(self.model, self.data)
-        q = self.spec.home_q()
-        for a, qi, aid in zip(self.qadr, q, self.aids):
-            self.data.qpos[a] = qi
-            self.data.ctrl[aid] = qi
-        if self.has_gripper:
-            w = self.spec.gripper.max_width / 2
-            for a, aid in zip(self.finger_q, self.finger_a):
-                self.data.qpos[a] = w
-                self.data.ctrl[aid] = w
         self.data.eq_active[:] = 0
-        self._held = None
+        for a in self.arms.values():
+            a._reset_pose()
         mujoco.mj_forward(self.model, self.data)
-        self._step(0.3, record=False)
+        self.step(0.3, record=False)
         self.frames = []
 
-    def _step(self, seconds: float, record: bool = True):
+    def step(self, seconds: float, record: bool = True):
         n = max(int(round(seconds / self.model.opt.timestep)), 1)
         for _ in range(n):
             mujoco.mj_step(self.model, self.data)
@@ -281,93 +307,7 @@ class MujocoArm(ArmBackend):
                     w, h = self.record_size
                     self.frames.append(self.render(self.record_camera, w, h))
 
-    def get_joints(self) -> np.ndarray:
-        return np.array([self.data.qpos[a] for a in self.qadr])
-
-    def follow_joint_path(self, path: np.ndarray, dt: float) -> None:
-        for k, q in enumerate(path):
-            for aid, qi in zip(self.aids, q):
-                self.data.ctrl[aid] = qi
-            self._step(dt)
-            self.sim_time_moving += dt
-            if self._drop_pending and self._held and k > len(path) // 3:
-                self._release_weld()  # the cube slips out
-                self._drop_pending = False
-        self._step(0.25)  # settle
-
-    # ------------------------------------------------------------ gripper
-    def gripper_width(self) -> float:
-        if not self.has_gripper:
-            return 0.0
-        return float(sum(self.data.qpos[a] for a in self.finger_q))
-
-    def set_gripper(self, width: float) -> float:
-        if not self.has_gripper:
-            return 0.0
-        g = self.spec.gripper
-        half = float(np.clip(width, g.min_width, g.max_width)) / 2
-        closing = half * 2 < self.gripper_width() - 1e-3
-        if not closing:
-            self._release_weld()
-        for aid in self.finger_a:
-            self.data.ctrl[aid] = half
-        self._step(0.6)
-        if closing:
-            self._maybe_attach()
-        return self.gripper_width()
-
-    def _object_in_tool(self, name) -> np.ndarray:
-        Tt = self.data.xmat[self.tool_bid].reshape(3, 3)
-        bid = self.model.body(name).id
-        return Tt.T @ (self.data.xpos[bid] - self.data.xpos[self.tool_bid])
-
-    def _maybe_attach(self):
-        w = self.gripper_width()
-        for name in self.obj_names:
-            p = self._object_in_tool(name)
-            half = next(o.half for o in self.scene.objects if o.name == name)
-            between = abs(p[0]) < half + 0.012 and abs(p[1]) < w / 2 + 0.01 and abs(p[2]) < half + 0.025
-            if between and w > half:  # fingers stopped on the cube
-                self._held = name
-                if self.assist_grasp:
-                    self._attach_weld(name)
-                if self.chaos_drop > 0 and self.rng.random() < self.chaos_drop:
-                    self._drop_pending = True
-                return
-        self._held = None
-
-    def _attach_weld(self, name):
-        eid = self.weld_ids[name]
-        bid = self.model.body(name).id
-        Rt = self.data.xmat[self.tool_bid].reshape(3, 3)
-        Ro = self.data.xmat[bid].reshape(3, 3)
-        relpos = Rt.T @ (self.data.xpos[bid] - self.data.xpos[self.tool_bid])
-        relq = _quat_from_R(Rt.T @ Ro)
-        # weld eq_data: anchor(3), relpose pos(3), relpose quat(4), torquescale(1)
-        self.model.eq_data[eid][0:3] = 0.0
-        self.model.eq_data[eid][3:6] = relpos
-        self.model.eq_data[eid][6:10] = relq
-        self.model.eq_data[eid][10] = 1.0
-        self.data.eq_active[eid] = 1
-
-    def _release_weld(self):
-        self.data.eq_active[:] = 0
-        if self._held and self.gripper_width() < 0.01:
-            self._held = None
-
-    def holding(self) -> Optional[str]:
-        if not self._held:
-            return None
-        # still physically near the fingers?
-        p = self._object_in_tool(self._held)
-        if np.linalg.norm(p) > 0.06:
-            self._held = None
-        return self._held
-
     # ------------------------------------------------------------ cameras
-    def camera_names(self) -> list[str]:
-        return ["overhead", "front", "side", "wrist"]
-
     def _renderer(self, w, h, depth=False):
         key = (w, h, depth)
         if key not in self._renderers:
@@ -398,11 +338,8 @@ class MujocoArm(ArmBackend):
         T[:3, 3] = self.data.cam_xpos[cid]
         return CameraFrame(name, rgb, depth, K, T)
 
-    # ------------------------------------------------------------ truth (for scoring only)
     def ground_truth_objects(self) -> dict:
-        out = {}
-        for n in self.obj_names:
-            out[n] = self.data.xpos[self.model.body(n).id].copy()
+        out = {n: self.data.xpos[self.model.body(n).id].copy() for n in self.obj_names}
         for tr in self.scene.trays:
             out[tr.name] = np.array([tr.pos[0], tr.pos[1], 0.004])
         return out
@@ -414,3 +351,168 @@ class MujocoArm(ArmBackend):
             except Exception:
                 pass
         self._renderers = {}
+
+
+class MujocoArm(ArmBackend):
+    """One arm inside a MujocoWorld. MujocoArm(spec, scene) makes a one arm world for you."""
+
+    def __init__(self, spec: ArmSpec, scene: Optional[SceneConfig] = None, *, world: Optional[MujocoWorld] = None,
+                 prefix: str = "", **world_kwargs):
+        self.spec = spec
+        self.prefix = prefix
+        if world is None:  # one arm shortcut: build our own world and adopt its arm
+            world = MujocoWorld([(prefix, spec)], scene, **world_kwargs)
+            self.__dict__.update(world.arms[prefix].__dict__)
+            world.arms[prefix] = self
+            return
+        self.world = world
+        m = world.model
+        p = prefix
+        self.jids = [m.joint(p + j.name).id for j in spec.joints]
+        self.qadr = [m.jnt_qposadr[i] for i in self.jids]
+        self.aids = [m.actuator(f"{p}act_{j.name}").id for j in spec.joints]
+        self.has_gripper = spec.gripper is not None
+        if self.has_gripper:
+            self.finger_q = [m.jnt_qposadr[m.joint(f"{p}finger_{s}").id] for s in ("left", "right")]
+            self.finger_a = [m.actuator(f"{p}act_finger_{s}").id for s in ("left", "right")]
+            self.weld_ids = {o: m.equality(f"{p}grasp_{o}").id for o in world.obj_names}
+        else:
+            self.weld_ids = {}
+        self.tool_bid = m.body(f"{p}tool").id
+        self._held: Optional[str] = None
+        self._drop_pending = False
+        self.sim_time_moving = 0.0
+
+    # passthroughs
+    @property
+    def model(self):
+        return self.world.model
+
+    @property
+    def data(self):
+        return self.world.data
+
+    @property
+    def frames(self):
+        return self.world.frames
+
+    @property
+    def scene(self):
+        return self.world.scene
+
+    def reset(self):
+        self.world.reset()
+
+    def _reset_pose(self):
+        d = self.world.data
+        q = self.spec.home_q()
+        for a, qi, aid in zip(self.qadr, q, self.aids):
+            d.qpos[a] = qi
+            d.ctrl[aid] = qi
+        if self.has_gripper:
+            w = self.spec.gripper.max_width / 2
+            for a, aid in zip(self.finger_q, self.finger_a):
+                d.qpos[a] = w
+                d.ctrl[aid] = w
+        self._held = None
+
+    def get_joints(self) -> np.ndarray:
+        return np.array([self.world.data.qpos[a] for a in self.qadr])
+
+    def follow_joint_path(self, path: np.ndarray, dt: float) -> None:
+        d = self.world.data
+        for k, q in enumerate(path):
+            for aid, qi in zip(self.aids, q):
+                d.ctrl[aid] = qi
+            self.world.step(dt)
+            self.sim_time_moving += dt
+            if self._drop_pending and self._held and k > len(path) // 3:
+                self._release_weld(force=True)  # the cube slips out
+                self._drop_pending = False
+        self.world.step(0.25)  # settle
+
+    # ------------------------------------------------------------ gripper
+    def gripper_width(self) -> float:
+        if not self.has_gripper:
+            return 0.0
+        return float(sum(self.world.data.qpos[a] for a in self.finger_q))
+
+    def set_gripper(self, width: float) -> float:
+        if not self.has_gripper:
+            return 0.0
+        g = self.spec.gripper
+        half = float(np.clip(width, g.min_width, g.max_width)) / 2
+        closing = half * 2 < self.gripper_width() - 1e-3
+        if not closing:
+            self._release_weld(force=True)
+        for aid in self.finger_a:
+            self.world.data.ctrl[aid] = half
+        self.world.step(0.6)
+        if closing:
+            self._maybe_attach()
+        return self.gripper_width()
+
+    def _object_in_tool(self, name) -> np.ndarray:
+        d = self.world.data
+        Tt = d.xmat[self.tool_bid].reshape(3, 3)
+        bid = self.world.model.body(name).id
+        return Tt.T @ (d.xpos[bid] - d.xpos[self.tool_bid])
+
+    def _maybe_attach(self):
+        w = self.gripper_width()
+        for name in self.world.obj_names:
+            p = self._object_in_tool(name)
+            half = next(o.half for o in self.world.scene.objects if o.name == name)
+            between = abs(p[0]) < half + 0.012 and abs(p[1]) < w / 2 + 0.01 and abs(p[2]) < half + 0.025
+            if between and w > half:  # fingers stopped on the cube
+                self._held = name
+                if self.world.assist_grasp:
+                    self._attach_weld(name)
+                if self.world.chaos_drop > 0 and self.world.rng.random() < self.world.chaos_drop:
+                    self._drop_pending = True
+                return
+        self._held = None
+
+    def _attach_weld(self, name):
+        m, d = self.world.model, self.world.data
+        eid = self.weld_ids[name]
+        bid = m.body(name).id
+        Rt = d.xmat[self.tool_bid].reshape(3, 3)
+        Ro = d.xmat[bid].reshape(3, 3)
+        # weld eq_data: anchor(3), relpose pos(3), relpose quat(4), torquescale(1)
+        m.eq_data[eid][0:3] = 0.0
+        m.eq_data[eid][3:6] = Rt.T @ (d.xpos[bid] - d.xpos[self.tool_bid])
+        m.eq_data[eid][6:10] = _quat_from_R(Rt.T @ Ro)
+        m.eq_data[eid][10] = 1.0
+        d.eq_active[eid] = 1
+
+    def _release_weld(self, force: bool = False):
+        for eid in self.weld_ids.values():
+            self.world.data.eq_active[eid] = 0
+        if force:
+            self._held = None
+
+    def holding(self) -> Optional[str]:
+        if not self._held:
+            return None
+        if np.linalg.norm(self._object_in_tool(self._held)) > 0.06:
+            self._held = None
+        return self._held
+
+    # ------------------------------------------------------------ cameras
+    def camera_names(self) -> list[str]:
+        return [c.name for c in self.world.scene.cameras] + ["wrist"]
+
+    def render(self, cam: str, w: int = 640, h: int = 480) -> np.ndarray:
+        return self.world.render(cam, w, h)
+
+    def read_camera(self, name: str) -> CameraFrame:
+        frame = self.world.read_camera(f"{self.prefix}wrist" if name == "wrist" else name)
+        frame.name = name
+        return frame
+
+    def ground_truth_objects(self) -> dict:
+        return self.world.ground_truth_objects()
+
+    def close(self):
+        self.world.close()

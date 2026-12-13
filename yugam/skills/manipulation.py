@@ -12,7 +12,7 @@ from typing import Optional
 
 import numpy as np
 
-from ..perception.detector import Detection, detect_objects, draw_detections
+from ..perception.detector import HUES, Detection, detect_objects, draw_detections, fuse_views, object_points
 from ..robot.arm import DOWN, Robot
 from ..runlog import RunLog
 
@@ -41,7 +41,7 @@ class Skills:
 
     def clear_view(self) -> None:
         """Move the arm out of the camera view (to home) if it is over the table."""
-        if self.robot.kin.tcp(self.robot.joints())[0] > 0.17:
+        if self.robot.kin.to_base(self.robot.kin.tcp(self.robot.joints()))[0] > 0.17:
             self.robot.home()
 
     def look(self, camera: Optional[str] = None, clear_view: bool = True) -> dict:
@@ -60,7 +60,7 @@ class Skills:
                              "position_m": [round(x, 3) for x in (d.center_pos or [])],
                              "size_m": d.size_m, "height_m": d.height_m and round(d.height_m, 3)} for d in dets],
                 "not_visible_now": hidden,
-                "note": "positions are in the robot base frame, meters; z is height above the table"}
+                "note": "positions are in the world frame (x forward from arm base, y left, z up), meters; z is height above the table"}
 
     def describe_scene(self, question: str = "", camera: Optional[str] = None) -> dict:
         cam = self._cam(camera)
@@ -228,3 +228,76 @@ class Skills:
                 res["vlm_opinion"] = {"error": str(e)[:200]}
         self.log.event("verify", object=object_name, target=str(target), result=res)
         return res
+
+    # ------------------------------------------------------------ multi view + handover
+    def locate_3d(self, object_name: str, cameras: Optional[list[str]] = None) -> dict:
+        """Find an object anywhere (also in the air, in another gripper) by fusing several cameras."""
+        color = next((c for c in HUES if object_name.lower().startswith(c)), None)
+        if color is None:
+            return {"ok": False, "message": f"locate_3d works with colored objects; got '{object_name}'"}
+        cams = cameras or [c for c in self.robot.backend.camera_names() if c != "wrist"]
+        sets = [object_points(self.robot.backend.read_camera(c), color) for c in cams]
+        r = fuse_views(sets)
+        self.log.event("locate_3d", object=object_name, cameras=cams, result=r)
+        if not r["found"]:
+            return {"ok": False, "message": f"no camera can see {object_name}"}
+        return {"ok": True, "name": object_name, "position_m": [round(x, 4) for x in r["center"]],
+                "size_m": [round(x, 3) for x in r["size"]], "seen_by_cameras": r["views"]}
+
+    def present(self, point: Optional[list[float]] = None) -> dict:
+        """Hold the grasped object still at a handover point, gripper down, fingers along world y."""
+        rb = self.robot
+        held = rb.backend.holding()
+        if not held:
+            return {"ok": False, "message": "nothing in the gripper to present"}
+        p = np.asarray(point if point is not None else self.handover_point, float)
+        r = rb.move_to(p + [0, 0, 0.05], approach=DOWN, finger_axis=[0, 1, 0])
+        if r.ok:
+            r = rb.move_linear(p, approach=DOWN, finger_axis=[0, 1, 0])
+        if not r.ok:
+            return {"ok": False, "message": f"cannot reach handover point: {r.message}", "reasons": r.reasons}
+        seen = self.locate_3d(held)
+        return {"ok": True, "message": f"holding {held} still at the handover point", "object": held,
+                "tool_pos_m": [round(x, 4) for x in rb.kin.tcp(rb.joints())],
+                "object_seen_at_m": seen.get("position_m")}
+
+    def receive(self, object_name: str) -> dict:
+        """Take an object that another arm is holding: find it with the cameras, come in from the
+        side with fingers vertical, and close."""
+        rb = self.robot
+        if rb.backend.holding():
+            return {"ok": False, "message": f"already holding {rb.backend.holding()}"}
+        seen = self.locate_3d(object_name)
+        if not seen.get("ok"):
+            return seen
+        p = np.asarray(seen["position_m"], float)
+        base = rb.kin.base_T[:3, 3]
+        app = p - base
+        app[2] = 0.0
+        app = app / (np.linalg.norm(app) + 1e-9)
+        rb.open_gripper()
+        r = rb.move_to(p - app * 0.10, approach=app, finger_axis=[0, 0, 1])
+        if r.ok:
+            r = rb.move_linear(p, approach=app, finger_axis=[0, 0, 1], step=0.015, speed=0.4)
+        if not r.ok:
+            return {"ok": False, "message": f"cannot reach the object: {r.message}", "reasons": r.reasons,
+                    "object_seen_at_m": seen["position_m"]}
+        g = rb.close_gripper()
+        held = rb.backend.holding()
+        return {"ok": bool(held), "message": f"grasped {held}" if held else "closed on nothing",
+                "holding": held, "object_seen_at_m": seen["position_m"], "gripper_width_m": g.get("width_m")}
+
+    def release_and_retreat(self, distance: float = 0.10) -> dict:
+        """Open the gripper and back away along the approach direction."""
+        rb = self.robot
+        before = rb.backend.holding()
+        rb.open_gripper()
+        T = rb.kin.fk(rb.joints())
+        back = T[:3, 3] - T[:3, 2] * distance
+        back[2] = max(back[2], T[2, 3])
+        r = rb.move_linear(back, approach=T[:3, 2], speed=0.5)
+        if not r.ok:
+            r = rb.home()
+        return {"ok": True, "message": f"released {before or 'nothing'} and moved back", "moved_back": r.ok}
+
+    handover_point = (0.375, 0.0, 0.22)

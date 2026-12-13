@@ -42,7 +42,9 @@ class Kinematics:
     def __init__(self, spec: ArmSpec):
         self.spec = spec
         self._origins = [_make_T(np.array(j.origin_xyz), np.array(j.origin_rpy)) for j in spec.joints]
-        self._origins[0] = _make_T(np.array(spec.base_xyz), np.zeros(3)) @ self._origins[0]
+        self.base_T = spec.base_T()
+        self.base_T_inv = np.linalg.inv(self.base_T)
+        self._origins[0] = self.base_T @ self._origins[0]
         self._tool = _make_T(np.array(spec.tool_xyz), np.array(spec.tool_rpy))
 
     # ------------------------------------------------------------- FK
@@ -65,6 +67,10 @@ class Kinematics:
     def tcp(self, q) -> np.ndarray:
         return self.fk(q)[:3, 3]
 
+    def to_base(self, p_world) -> np.ndarray:
+        """World point -> this arm's base frame."""
+        return (self.base_T_inv @ np.append(np.asarray(p_world, float), 1.0))[:3]
+
     def link_points(self, q) -> np.ndarray:
         """Joint origins + tool point (for collision / workspace checks)."""
         frames, tool = self.frames(q)
@@ -85,16 +91,21 @@ class Kinematics:
     # ------------------------------------------------------------- IK
     def ik(self, target_pos, approach: Optional[np.ndarray] = None, q0=None, *,
            pos_tol=2e-3, axis_tol_deg=4.0, max_iters=300, restarts=8,
-           approach_weight=0.3, seed: int = 0) -> IKResult:
+           approach_weight=0.3, seed: int = 0, finger_axis: Optional[np.ndarray] = None) -> IKResult:
         """Solve for joints that put the tool at target_pos.
 
         approach: unit vector the tool z axis should point along (e.g. [0,0,-1] for top down).
         It is used only when the arm has >= 4 joints.
+        finger_axis: optional direction for the tool y axis (the line the fingers close along).
+        Needs >= 5 joints. Used for handovers so two grippers do not clash.
         """
         target = np.asarray(target_pos, dtype=float)
-        lo, hi = self.spec.lower, self.spec.upper
+        # stay a little inside the joint limits, so the safety guard (margin 0.02 rad) accepts the answer
+        lo, hi = self.spec.lower + 0.03, self.spec.upper - 0.03
         use_axis = approach is not None and self.spec.dof >= 4
         a_des = None if approach is None else np.asarray(approach, dtype=float) / np.linalg.norm(approach)
+        use_fing = finger_axis is not None and use_axis and self.spec.dof >= 5
+        f_des = None if finger_axis is None else np.asarray(finger_axis, float) / np.linalg.norm(finger_axis)
         rng = np.random.default_rng(seed)
         starts = [np.clip(np.asarray(q0 if q0 is not None else self.spec.home_q(), dtype=float), lo, hi)]
         starts.append(np.clip(self.spec.home_q(), lo, hi))
@@ -113,7 +124,13 @@ class Kinematics:
                     a = T[:3, 2]
                     e_rot = np.cross(a, a_des)
                     # align only the approach axis: remove rotation about the axis itself
-                    J = np.vstack([Jv, approach_weight * (Jw - np.outer(a_des, a_des) @ Jw)])
+                    if use_fing:
+                        # full orientation: approach axis + finger axis (sign free: fingers are symmetric)
+                        y = T[:3, 1] * (1 if np.dot(T[:3, 1], f_des) >= 0 else -1)
+                        e_rot = e_rot + np.cross(y, f_des)
+                        J = np.vstack([Jv, approach_weight * Jw])
+                    else:
+                        J = np.vstack([Jv, approach_weight * (Jw - np.outer(a_des, a_des) @ Jw)])
                     e = np.concatenate([e_pos, approach_weight * e_rot])
                 else:
                     J, e = Jv, e_pos
@@ -125,7 +142,8 @@ class Kinematics:
                 if n > 0.3:
                     dq *= 0.3 / n
                 q = np.clip(q + dq, lo, hi)
-            res = self._score(q, target, a_des if use_axis else None, pos_tol, axis_tol_deg, it + 1)
+            res = self._score(q, target, a_des if use_axis else None, pos_tol, axis_tol_deg, it + 1,
+                              f_des if use_fing else None)
             if best is None or (res.success and not best.success) or \
                     (res.success == best.success and res.pos_err + 0.001 * res.axis_err_deg < best.pos_err + 0.001 * best.axis_err_deg):
                 best = res
@@ -135,11 +153,14 @@ class Kinematics:
                 break
         return best
 
-    def _score(self, q, target, a_des, pos_tol, axis_tol_deg, iters) -> IKResult:
+    def _score(self, q, target, a_des, pos_tol, axis_tol_deg, iters, f_des=None) -> IKResult:
         T = self.fk(q)
         pe = float(np.linalg.norm(target - T[:3, 3]))
         ae = 0.0
         if a_des is not None:
             ae = float(np.degrees(np.arccos(np.clip(np.dot(T[:3, 2], a_des), -1, 1))))
+        if f_des is not None:
+            fe = float(np.degrees(np.arccos(np.clip(abs(np.dot(T[:3, 1], f_des)), -1, 1))))
+            ae = max(ae, fe)
         ok = pe < pos_tol * 2.5 and (a_des is None or ae < axis_tol_deg * 2)
         return IKResult(q=q, success=ok, pos_err=pe, axis_err_deg=ae, iters=iters)

@@ -145,3 +145,40 @@ def draw_detections(rgb: np.ndarray, dets: list[Detection]) -> np.ndarray:
         dr.rectangle(d.bbox, outline=(255, 255, 255), width=2)
         dr.text((d.bbox[0], max(d.bbox[1] - 12, 0)), d.name, fill=(255, 255, 255))
     return np.asarray(im)
+
+
+def object_points(frame: CameraFrame, color: str, min_area: int = 30, largest_only: bool = True) -> np.ndarray:
+    """3D points (world) of the pixels of one color blob. Empty array if not seen."""
+    if frame.depth is None:
+        return np.zeros((0, 3))
+    mask = color_mask(frame.rgb, color)
+    comps = list(_components(mask, min_area))
+    if not comps:
+        return np.zeros((0, 3))
+    comp = max(comps, key=lambda c: c.sum()) if largest_only else np.any(comps, axis=0)
+    ys, xs = np.nonzero(comp)
+    d = frame.depth[ys, xs]
+    good = np.isfinite(d) & (d > 0)
+    P = _deproject_many(frame, xs[good], ys[good], d[good])
+    return _drop_outliers(P)
+
+
+def _drop_outliers(P: np.ndarray, keep_within: float = 0.06) -> np.ndarray:
+    """Edge pixels can take the depth of what is behind the object. Keep points near the median."""
+    if len(P) < 5:
+        return P
+    med = np.median(P, axis=0)
+    keep = np.linalg.norm(P - med, axis=1) < keep_within
+    return P[keep] if keep.sum() >= 5 else P
+
+
+def fuse_views(point_sets: list[np.ndarray]) -> dict:
+    """Combine points of one object seen from several cameras.
+    Each camera sees different faces, so the box around all points is close to the real object."""
+    pts = [p for p in point_sets if len(p)]
+    if not pts:
+        return {"found": False}
+    P = np.vstack(pts)
+    lo, hi = np.percentile(P, 2, 0), np.percentile(P, 98, 0)
+    return {"found": True, "center": ((lo + hi) / 2).tolist(), "size": (hi - lo).tolist(),
+            "views": len(pts), "n_points": int(len(P))}
