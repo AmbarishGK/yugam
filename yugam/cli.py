@@ -1,0 +1,165 @@
+"""Command line tool.
+
+  yugam check                      is everything installed? can the sim render? is the Nebius key OK?
+  yugam models                     list models your Nebius key can use
+  yugam handover                   main demo: two arms talk and hand a cube over (mock planners)
+  yugam handover --llm nebius      same, but each arm is planned by a Nebius model
+  yugam demo "put the red cube on the blue tray"     one arm, one task
+  yugam bench                      success rate over many seeds and arm types
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+
+os.environ.setdefault("MUJOCO_GL", "egl")
+
+HANDOVER_TASK = "Hand the red cube from A to B, and B puts it on the blue tray."
+
+
+def cmd_check(a) -> int:
+    from .config import Settings
+    ok = True
+    print("Python", sys.version.split()[0])
+    for mod in ("numpy", "mujoco", "openai", "PIL", "scipy", "imageio"):
+        try:
+            m = __import__(mod)
+            print(f"  ok   {mod} {getattr(m, '__version__', '')}")
+        except Exception as e:  # noqa: BLE001
+            ok = False
+            print(f"  FAIL {mod}: {e}")
+    try:
+        from .robot.sim_mujoco import MujocoArm
+        from .robot.spec import load_arm
+        be = MujocoArm(load_arm("arm6"), record_camera=None)
+        img = be.read_camera("overhead").rgb
+        be.close()
+        print(f"  ok   sim renders ({img.shape[1]}x{img.shape[0]}, MUJOCO_GL={os.environ.get('MUJOCO_GL')})")
+    except Exception as e:  # noqa: BLE001
+        ok = False
+        print(f"  FAIL sim render: {e}\n       Try MUJOCO_GL=egl or MUJOCO_GL=osmesa, or on a Mac MUJOCO_GL=glfw")
+    s = Settings.from_env()
+    if not s.has_key:
+        print("  --   no NEBIUS_API_KEY set (fine for mock mode). Copy .env.example to .env and add your key.")
+    else:
+        try:
+            from .llm.client import NebiusClient
+            names = NebiusClient(s).list_models()
+            print(f"  ok   Nebius key works, {len(names)} models")
+            for m in (s.planner_model, s.vlm_model):
+                print(f"  {'ok  ' if m in names else 'WARN'} model {m} {'found' if m in names else 'NOT in your list'}")
+        except Exception as e:  # noqa: BLE001
+            ok = False
+            print(f"  FAIL Nebius call: {e}")
+    print("All good." if ok else "Some checks failed.")
+    return 0 if ok else 1
+
+
+def cmd_models(a) -> int:
+    from .config import Settings
+    from .llm.client import NebiusClient
+    for m in NebiusClient(Settings.from_env()).list_models():
+        print(m)
+    return 0
+
+
+def cmd_handover(a) -> int:
+    from .harness import build_team
+    h = build_team(a.arms.split(","), seed=a.seed, gap=a.gap, chaos_drop=a.chaos, record=not a.no_video,
+                   task_name="handover")
+    try:
+        res = h.run(a.task, llm=a.llm, model=a.model, max_steps=a.max_steps)
+    finally:
+        video = h.close(save_video=not a.no_video)
+    print(f"\nResult: {'SUCCESS' if res.success else 'FAILED' if res.success is False else 'NOT CHECKED'}"
+          f"   log: {h.log.dir}" + (f"   video: {video}" if video else ""))
+    return 0 if res.success else 1
+
+
+def cmd_demo(a) -> int:
+    from .harness import build, make_llm
+    h = build(a.arm, seed=a.seed, chaos_drop=a.chaos, use_vlm=a.vlm, record=not a.no_video, task_name=a.task)
+    try:
+        res = h.run(a.task, make_llm(a.llm, h.settings, a.model), a.max_steps)
+    finally:
+        video = h.close(save_video=not a.no_video)
+    print(f"\nResult: verified={res.verified_success}   log: {res.run_dir}" + (f"   video: {video}" if video else ""))
+    return 0 if res.verified_success else 1
+
+
+def cmd_bench(a) -> int:
+    from .harness import build, build_team, make_llm
+    rows = []
+    for arms in a.teams.split(";"):
+        for seed in range(a.seeds):
+            h = build_team(arms.split(","), seed=seed, quiet=True, log=False, record=False, chaos_drop=a.chaos)
+            r = h.run(HANDOVER_TASK, llm=a.llm, model=a.model)
+            h.close(save_video=False)
+            rows.append(("handover " + arms, seed, bool(r.success)))
+            print(f"handover {arms:12s} seed {seed}: {'ok' if r.success else 'FAIL'}", flush=True)
+    for arm in a.single.split(","):
+        if not arm:
+            continue
+        for seed in range(a.seeds):
+            h = build(arm, seed=seed, quiet=True, log=False, record=False, chaos_drop=a.chaos)
+            r = h.run("put the red cube on the blue tray", make_llm(a.llm, h.settings, a.model))
+            h.close(save_video=False)
+            rows.append(("pick-place " + arm, seed, bool(r.verified_success)))
+            print(f"pick-place {arm:10s} seed {seed}: {'ok' if r.verified_success else 'FAIL'}", flush=True)
+    by = {}
+    for name, _, ok in rows:
+        by.setdefault(name, []).append(ok)
+    print("\nSuccess rate")
+    for name, oks in by.items():
+        print(f"  {name:28s} {sum(oks)}/{len(oks)}")
+    if a.json:
+        print(json.dumps({k: sum(v) / len(v) for k, v in by.items()}))
+    return 0
+
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(prog="yugam", description="Agentic harness for robot arms")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("check", help="check install, sim and Nebius key").set_defaults(fn=cmd_check)
+    sub.add_parser("models", help="list Nebius models").set_defaults(fn=cmd_models)
+
+    def common(sp):
+        sp.add_argument("--llm", default="mock", choices=["mock", "nebius"], help="planner (default mock)")
+        sp.add_argument("--model", default=None, help="Nebius model id (default from .env)")
+        sp.add_argument("--seed", type=int, default=1)
+        sp.add_argument("--chaos", type=float, default=0.0, help="chance the gripper drops the object (0..1)")
+        sp.add_argument("--max-steps", type=int, default=30)
+        sp.add_argument("--no-video", action="store_true")
+
+    h = sub.add_parser("handover", help="two arms hand a cube over (main demo)")
+    common(h)
+    h.add_argument("--arms", default="arm6,arm6", help="giver,receiver presets, for example arm4,arm7")
+    h.add_argument("--gap", type=float, default=0.75, help="distance between the two arm bases (m)")
+    h.add_argument("--task", default=HANDOVER_TASK)
+    h.set_defaults(fn=cmd_handover)
+
+    d = sub.add_parser("demo", help="one arm does one task")
+    common(d)
+    d.add_argument("task", nargs="?", default="put the red cube on the blue tray")
+    d.add_argument("--arm", default="arm6", help="arm3..arm7, so101, or a .urdf path")
+    d.add_argument("--vlm", action="store_true", help="also use the Nebius vision model")
+    d.set_defaults(fn=cmd_demo)
+
+    b = sub.add_parser("bench", help="success rate over seeds")
+    b.add_argument("--llm", default="mock", choices=["mock", "nebius"])
+    b.add_argument("--model", default=None)
+    b.add_argument("--seeds", type=int, default=3)
+    b.add_argument("--teams", default="arm6,arm6;arm4,arm7")
+    b.add_argument("--single", default="arm4,arm6")
+    b.add_argument("--chaos", type=float, default=0.0)
+    b.add_argument("--json", action="store_true")
+    b.set_defaults(fn=cmd_bench)
+
+    a = p.parse_args(argv)
+    return a.fn(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

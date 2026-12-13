@@ -1,0 +1,230 @@
+# Yugam
+
+Yugam is an agentic harness for robot arms. A language model plans, calls tools, looks through cameras, and checks its own work. Every move goes through a safety guard before it reaches the robot.
+
+The main demo: **two arms that talk to each other and hand a cube over.** Arm A picks the cube and holds it out. It tells arm B where it is. Arm B finds the cube with the cameras, takes it, says "got it", and only then does A let go. B puts the cube on a tray and checks with the camera that it landed.
+
+![handover](docs/handover.png)
+
+It runs on a laptop with the MuJoCo simulator. It works offline with built in rule based planners, or with real models through Nebius Token Factory.
+
+## What is inside
+
+| Part | What it does |
+| --- | --- |
+| Arm model | Any serial arm with 3 to 7 joints. Built in presets `arm3` ... `arm7` and `so101`, or load your own `.urdf`. Forward and inverse kinematics, joint limits, gripper. |
+| Simulator | MuJoCo scene with a table, colored cubes, trays, and overhead, front, side and wrist cameras (color and depth). One arm or two arms facing each other. |
+| Perception | Color detector with 3D positions from depth (2 to 4 mm error in sim). Multi camera fusion to find an object in the air or in another gripper. Optional vision language model through Nebius for pointing, describing and checking. |
+| Agent | Plan, call a tool, read the result, repeat. OpenAI style tool calling, with a plain JSON fallback for models without tool calling. Success comes from the camera check, not from what the model says. |
+| Team | One agent per arm. A shared message channel (`send_message`, `wait_for_message`) and a shared board (`team_status`: where every arm is, what it holds, what anyone has seen). |
+| Safety guard | Joint limits, biggest allowed joint jump, speed limits, workspace box, table height, keep out zones, distance to the other arm, and an optional "ask a human" mode. |
+| Hardware hooks | LeRobot SO-101 (dry run by default) and ROS 2 `ros2_control` arms. Not tested on real robots yet. |
+| Logs | Every run writes `runs/<time>-<task>/`: events, camera pictures with detections, a video, and a summary. |
+
+## Setup
+
+You need Python 3.10 or newer.
+
+```bash
+git clone https://github.com/AmbarishGK/yugam.git
+cd yugam
+python -m venv .venv
+source .venv/bin/activate
+pip install -e ".[dev]"
+cp .env.example .env        # then put your Nebius key in .env
+yugam check
+```
+
+`yugam check` tells you if the simulator can draw pictures and if your Nebius key works.
+
+If the picture check fails:
+
+* Linux with no screen: `export MUJOCO_GL=egl`. If that fails, install Mesa (`sudo apt install libegl1 libgl1 libosmesa6`) or try `MUJOCO_GL=osmesa`.
+* Mac: `export MUJOCO_GL=glfw`.
+
+The key lives only in `.env`. That file is in `.gitignore`. Never commit it.
+
+## Run the demos
+
+Main demo, two arms, offline planners:
+
+```bash
+yugam handover
+```
+
+You will see each arm think, call tools and send messages:
+
+```
+[A] [tool] present({})
+[A] [tool] send_message({"to": "B", "text": "ready: I am holding the red_cube at the handover point, take it", ...})
+[B] [tool] receive({"object_name": "red_cube"})
+[B] [tool] send_message({"to": "A", "text": "got it: I am holding the red_cube, you can let go"})
+[A] [tool] release_and_retreat({})
+[B] [tool] verify({"object_name": "red_cube", "target": "blue_tray"})
+[team done] success=True (camera checked)
+```
+
+The video is saved in `runs/.../video.gif`.
+
+Same demo, but each arm is planned by a Nebius model:
+
+```bash
+yugam handover --llm nebius
+yugam handover --llm nebius --model zai-org/GLM-5.4
+```
+
+Arms with a different number of joints work together too:
+
+```bash
+yugam handover --arms arm4,arm7
+```
+
+One arm, one task:
+
+```bash
+yugam demo "put the red cube on the blue tray"
+yugam demo "stack the yellow cube on the green cube" --arm arm4
+yugam demo "sort all cubes onto the purple tray" --arm arm7
+yugam demo "put the red cube on the blue tray" --llm nebius --vlm
+```
+
+Make the gripper sometimes drop things, to test recovery:
+
+```bash
+yugam demo "put the red cube on the blue tray" --chaos 0.5
+```
+
+Success rate over many runs (handy for comparing models):
+
+```bash
+yugam bench
+yugam bench --llm nebius --seeds 5
+```
+
+## Nebius models
+
+Nebius Token Factory speaks the OpenAI API. Yugam uses:
+
+* `YUGAM_PLANNER_MODEL` for planning and tool calls. Default `Qwen/Qwen3.8-27B`.
+* `YUGAM_VLM_MODEL` for camera questions. Default `nvidia/Nemotron-3.5-Super-VL`.
+
+Run `yugam models` to see what your key can use, and change them in `.env`. If a model does not support tool calling, Yugam switches to a plain JSON format by itself.
+
+The defaults come from the Nebius model page. They were not tried with a real key while building this, so run `yugam check` first.
+
+## How it fits together
+
+```
+        task text
+           |
+   planner model (Nebius or offline)  <-----------------+
+           |  tool call                                  |
+   tools -> skills -> robot -> safety guard -> sim or real arm
+           |  result + camera pictures                   |
+           +---------------------------------------------+
+
+   Team: one loop per arm, plus
+     message channel   send_message / wait_for_message
+     shared board      team_status (arms, held objects, seen objects, messages)
+     guards that know where the other arm is
+```
+
+An arm that is waiting for a message is paused and costs no model calls. If both arms wait at the same time, the oldest wait times out, so a run never hangs.
+
+Tools each arm can call:
+
+* Looking: `look`, `locate`, `locate_3d`, `describe_scene`, `verify`, `get_robot_info`
+* Doing: `pick`, `place`, `move_to`, `move_joints`, `open_gripper`, `close_gripper`, `go_home`, `run_policy`
+* Team: `send_message`, `wait_for_message`, `team_status`, `present`, `receive`, `release_and_retreat`
+* `finish`
+
+All positions are in meters in one world frame. Arm A's base is the origin. x points from A toward B, z points up, and the table top is z = 0.
+
+## Code map
+
+```
+yugam/
+  robot/spec.py         arm description, presets, URDF in and out
+  robot/kinematics.py   forward kinematics, Jacobian, inverse kinematics
+  robot/arm.py          Robot: safe moves, straight line moves, gripper
+  robot/sim_mujoco.py   MuJoCo world, one or more arms, cameras
+  robot/hardware.py     SO-101 (LeRobot) and ROS 2 backends
+  perception/           color detector, depth to 3D, multi camera fusion, Nebius vision
+  safety/guard.py       safety guard
+  skills/               pick, place, verify, present, receive, ...
+  agent/                tool list, prompts, agent loop
+  team/                 message channel, shared board, team runner
+  llm/                  Nebius client, offline planners
+  policies/             learned or scripted policies (wave, LeRobot template)
+  harness.py            builds everything for one arm or a team
+  cli.py                the yugam command
+tests/                  23 tests, all run offline
+```
+
+## Use it in your own code
+
+```python
+from yugam.harness import build_team
+
+h = build_team(("arm6", "arm6"), seed=1)
+result = h.run("Hand the red cube from A to B, and B puts it on the blue tray.", llm="nebius")
+print(result.success)
+h.close()
+```
+
+To add a tool, add a function to `yugam/skills/manipulation.py` and register it in `yugam/agent/tools.py` (or `yugam/team/tools.py` for team tools). The model sees the name, the description and the argument schema.
+
+To add a learned policy (for example a LeRobot ACT or SmolVLA policy), subclass `Policy` in `yugam/policies/base.py`. The agent can then call it with `run_policy`, and its commands still go through the safety guard.
+
+## Real hardware (not tested yet)
+
+Please start in dry run mode and with small moves.
+
+SO-101 with LeRobot:
+
+```bash
+pip install -e ".[so101]"
+```
+
+```python
+from yugam.harness import build
+h = build("so101", backend="so101", hw_kwargs={"live": False, "port": "/dev/ttyACM0",
+                                               "cameras_json": "configs/cameras_example.json"})
+```
+
+* `live=False` prints the commands and moves nothing. Set `live=True` only when the mapping is right.
+* The `so101` preset has rough sizes. For real use, load the official SO-101 URDF: `build("path/to/so101.urdf", backend="so101", ...)`.
+* LeRobot angles and Yugam angles can differ in sign and zero. Set `joint_map` (motor, sign, offset_deg) in `SO101Config`.
+* There is an extra hardware limit of 8 degrees per command.
+* A plain USB camera has no depth. Yugam then assumes objects lie on the table plane, so give it a measured camera pose in `configs/`.
+
+ROS 2: source your ROS 2 setup, then `build("my_arm.urdf", backend="ros2", hw_kwargs={"controller": "/joint_trajectory_controller"})`. The gripper is a hook you still need to wire.
+
+## Hackathon tracks
+
+* **Track 1, agentic harness:** this whole repo. Planning model, tool calling, sim, perception, safety, and two arms that coordinate through messages and shared vision.
+* **Track 2, industrial policies:** `yugam bench` gives success rates over seeds, arm types and drop rates. Plug a trained policy into `policies/` and compare it with the model planner on the same tasks.
+* **Track 3, humanoid benchmark:** not covered. The arm model, safety guard and agent loop could drive one humanoid arm, but there is no Unity link.
+
+## What is tested and what is not
+
+Tested here, in simulation:
+
+* Inverse kinematics on all presets, URDF round trip, safety guard rules.
+* One arm: pick and place, sorting, stacking on 3 to 7 joint arms, verified by the camera.
+* Two arms: handover passes on every combination tried (arm6 with arm6, arm4 with arm7, arm5 with arm6, arm7 with arm7, and more, several seeds each). If the receiver fails, the giver keeps holding the cube.
+* The Nebius client code with a fake endpoint, both with tool calling and with the JSON fallback.
+
+Not tested:
+
+* Real Nebius calls and model quality (no key was used while building). Model names may need a change.
+* The Nebius vision model for pointing and checking.
+* SO-101, ROS 2 and the LeRobot policy template on real robots.
+
+Known limits:
+
+* In the sim, arms take turns moving. They do not move at the same time.
+* Grasping in the sim uses a helper that locks the cube to the gripper once it is well inside the fingers. Real grippers need real grasp checks.
+* The color detector only knows red, green, blue, yellow, purple and orange. Use `locate` with the vision model for other things.
+* The receiving arm needs 5 or more joints, so it can turn its fingers upright. The giving arm needs 4 or more.
+

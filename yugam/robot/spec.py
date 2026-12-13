@@ -272,23 +272,32 @@ def make_preset(name: str) -> ArmSpec:
                   _j("wrist_pitch", fore * 0.5, _Y, -130, 130), _j("wrist_roll", 0.04, _Z, -170, 170, 2.5)]
         tool = (0.0, 0.0, 0.09)
         home = [0.0, 0.3, 0.0, 1.3, 0.0, 1.4, 0.0]
+    elif name == "so101":
+        # Rough SO-101 sizes (meters) with LeRobot joint names. Good for planning in sim and dry runs.
+        # For the real arm, load the official URDF instead: --arm path/to/so101.urdf
+        joints = [_j("shoulder_pan", 0.06, _Z, -110, 110), _j("shoulder_lift", 0.05, _Y, -100, 100),
+                  _j("elbow_flex", 0.116, _Y, -100, 100), _j("wrist_flex", 0.135, _Y, -100, 100),
+                  _j("wrist_roll", 0.03, _Z, -160, 160, 2.5)]
+        tool = (0.0, 0.0, 0.08)
+        home = [0.0, 0.6, 1.2, 1.2, 0.0]
     else:
         raise ValueError(f"Unknown arm preset '{name}'. Use one of {PRESETS} or a URDF path.")
     spec = ArmSpec(name=name, joints=joints, tool_xyz=tool, home=home)
     # tuck the arm back so the overhead camera can see the table
     from .kinematics import Kinematics
-    r = Kinematics(spec).ik(TUCK_POS, approach=[0, 0, -1] if spec.dof >= 4 else None, q0=home)
+    tuck = TUCK_POS if name != "so101" else (0.12, 0.0, 0.12)
+    r = Kinematics(spec).ik(tuck, approach=[0, 0, -1] if spec.dof >= 4 else None, q0=home)
     if r.success:
         spec.home = [float(x) for x in r.q]
     return spec
 
 
 TUCK_POS = (0.10, 0.0, 0.30)
-PRESETS = ("arm3", "arm4", "arm5", "arm6", "arm7")
+PRESETS = ("arm3", "arm4", "arm5", "arm6", "arm7", "so101")
 
 
 def load_arm(name_or_path: str, **urdf_kwargs) -> ArmSpec:
-    """Preset name (arm3..arm7) or a path to a .urdf file."""
+    """Preset name (arm3..arm7, so101) or a path to a .urdf file."""
     if name_or_path.endswith(".urdf"):
         return ArmSpec.from_urdf(name_or_path, **urdf_kwargs)
     return make_preset(name_or_path)

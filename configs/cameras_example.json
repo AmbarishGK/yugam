@@ -1,0 +1,13 @@
+{
+  "note": "Example only. Measure your own camera. K is the 3x3 intrinsics. T_world_cam is the camera pose in the robot base frame, OpenCV convention (x right, y down, z forward). This one looks straight down from 0.8 m above (0.25, 0, 0).",
+  "cameras": [
+    {
+      "name": "overhead",
+      "source": 0,
+      "width": 640,
+      "height": 480,
+      "K": [[600, 0, 320], [0, 600, 240], [0, 0, 1]],
+      "T_world_cam": [[0, -1, 0, 0.25], [-1, 0, 0, 0.0], [0, 0, -1, 0.8], [0, 0, 0, 1]]
+    }
+  ]
+}

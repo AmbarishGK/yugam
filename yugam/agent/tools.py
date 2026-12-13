@@ -1,8 +1,6 @@
 """Tool registry: the list of actions the LLM can call, with JSON schemas.
 
-The same registry is used by the agent loop (OpenAI style function calling)
-and by the MCP server (so Claude Desktop / Claude Code / any MCP client can
-drive the robot).
+The same registry is used by the agent loop (OpenAI style function calling).
 """
 from __future__ import annotations
 
