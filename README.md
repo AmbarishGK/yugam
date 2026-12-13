@@ -228,6 +228,7 @@ yugam/
   llm/                  Nebius client, offline planners
   policies/             learned or scripted policies (wave, LeRobot template)
   memory.py             shared scene memory, action history, earlier runs
+  rerun_export.py       optional Rerun recording (--rerun)
   mcp_server.py         Yugam as an MCP server (yugam mcp)
   names.py              scene names the agents see (red_part, fixture) and the sim names
   harness.py            builds everything for one arm or a team
@@ -282,6 +283,18 @@ ROS 2: source your ROS 2 setup, then `build("my_arm.urdf", backend="ros2", hw_kw
 * **Track 2, industrial policies:** `yugam bench` gives success rates over seeds, arm types and drop rates. Plug a trained policy into `policies/` and compare it with the model planner on the same tasks.
 * **Track 3, humanoid benchmark:** not covered. The arm model, safety guard and agent loop could drive one humanoid arm, but there is no Unity link.
 
+## Optional: Rerun recording
+
+[Rerun](https://rerun.io/) is a viewer for robot data. With `--rerun`, a run also saves `run.rrd`: both camera views, what the agents said and did, and the shared memory, all on one timeline you can scrub through. Good for the demo screen next to the video.
+
+```bash
+pip install -e ".[viewer]"                  # adds rerun-sdk, only needed for this
+yugam video --rerun                          # demo.mp4 and run.rrd in the run folder
+rerun runs/<run folder>/run.rrd              # opens the viewer
+```
+
+Without rerun-sdk installed, everything else works the same and `--rerun` just prints how to install it.
+
 ## Point sub-goals: pick by description
 
 `locate` and `pick` also take a description like "the cube closest to the blue tray". The color detector cannot answer that, so the vision model marks one pixel on the camera picture, and the depth image turns that pixel into a 3D point for the arm (the idea from the X-Harness study). Offline, the stand in marks the pixel from the sim, so the pixel to 3D path is tested without a key. Plain names like "red cube" still use the color detector.
@@ -334,6 +347,7 @@ Tested here, in simulation:
 * Memory: a run remembers where the cube ended (on the tray), and the next run loads it and puts it in the prompt. A broken memory file is ignored, not fatal.
 * The demo video and `yugam preflight`, including a wrong model name and a broken `MUJOCO_GL`, against a fake Nebius endpoint.
 * The Nebius client code with a fake endpoint, both with tool calling and with the JSON fallback.
+* Rerun: `--rerun` writes a valid `run.rrd` (checked with `rerun rrd stats`); the tests skip this when rerun-sdk is not installed.
 * Point sub-goals: "the cube closest to the blue tray" is found by a marked pixel plus depth (within 1 cm), then picked and verified.
 * The MCP server: the tests speak JSON-RPC to it, and it was also checked with the official MCP Python client (version 2.3.0): list tools, pick, place, verify, camera picture, and the safety guard blocking a move below the table.
 * The Cosmos backend against a fake OpenAI compatible server: it sends the camera picture, reads `<think>` and `<answer>`, and a full cell handover uses it for the second look.

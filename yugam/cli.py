@@ -100,9 +100,11 @@ def cmd_handover(a) -> int:
     try:
         res = h.run(task, llm=a.llm, model=a.model, max_steps=a.max_steps)
     finally:
-        video = h.close(save_video=not a.no_video)
+        video = h.close(save_video=not a.no_video, rerun=getattr(a, "rerun", False))
     print(f"\nResult: {'SUCCESS' if res.success else 'FAILED' if res.success is False else 'NOT CHECKED'}"
           f"   log: {h.log.dir}" + (f"   video: {video}" if video else ""))
+    if h.rerun_path:
+        print(f"Rerun recording: {h.rerun_path}   open it with: rerun {h.rerun_path}")
     return 0 if res.success else 1
 
 
@@ -230,6 +232,8 @@ def main(argv=None) -> int:
     h.add_argument("--scene", default="cell", choices=["cell", "cubes"],
                    help="cell: industrial cell with conveyor and fixture (default). cubes: plain table, the fallback")
     h.add_argument("--polished", action="store_true", help="two camera side by side demo video (demo.mp4)")
+    h.add_argument("--rerun", action="store_true",
+                   help="also save run.rrd for the Rerun viewer (pip install -e \".[viewer]\")")
     h.set_defaults(fn=cmd_handover)
 
     v = sub.add_parser("video", help="one command: polished side by side demo video")
@@ -238,6 +242,8 @@ def main(argv=None) -> int:
     v.add_argument("--gap", type=float, default=0.75)
     v.add_argument("--task", default=None)
     v.add_argument("--scene", default="cell", choices=["cell", "cubes"])
+    v.add_argument("--rerun", action="store_true",
+                   help="also save run.rrd for the Rerun viewer (pip install -e \".[viewer]\")")
     v.set_defaults(fn=cmd_video)
 
     d = sub.add_parser("demo", help="one arm does one task")

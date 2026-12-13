@@ -130,6 +130,7 @@ class TeamHarness:
     scene: str = ""
     title: str = "Yugam   two arms hand over a cube"
     scene_note: str = ""
+    rerun_path: Optional[str] = None
 
     def team(self, llms: dict, max_steps: int = 30, max_rounds: int = 80):
         from .team.runner import Team, team_prompt
@@ -151,10 +152,20 @@ class TeamHarness:
         self.log.summary(**res.to_dict())
         return res
 
-    def close(self, save_video: bool = True, polished: Optional[bool] = None) -> Optional[str]:
-        """Save the video (polished demo MP4 if both cameras were recorded, else a GIF) and clean up."""
+    def close(self, save_video: bool = True, polished: Optional[bool] = None,
+              rerun: bool = False) -> Optional[str]:
+        """Save the video (polished demo MP4 if both cameras were recorded, else a GIF) and clean up.
+        rerun=True also saves run.rrd for the Rerun viewer (needs: pip install rerun-sdk)."""
         path = None
         w = self.world
+        if rerun and self.log.enabled and getattr(w, "frames", None):
+            from . import rerun_export
+            if rerun_export.available():
+                self.rerun_path = rerun_export.export(
+                    str(self.log.dir / "run.rrd"), dict(getattr(w, "frames_by_cam", {}) or {"front": w.frames}),
+                    self.log.captions, self.memory.timeline if self.memory else None, title=self.title)
+            else:
+                print('Rerun is not installed, so no run.rrd. Install it with: pip install -e ".[viewer]"')
         if save_video and self.log.enabled and getattr(w, "frames", None):
             if polished is None:
                 polished = len(getattr(w, "record_cameras", [])) > 1
