@@ -1,7 +1,8 @@
 """One place to build the full stack: robot backend + safety + skills + tools + planner."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Optional
 
 from .agent.loop import Agent, AgentResult
@@ -14,6 +15,19 @@ from .robot.spec import load_arm
 from .runlog import RunLog
 from .safety.guard import Box, SafetyConfig
 from .skills.manipulation import Skills
+from .memory import Memory, add_memory_tools
+
+
+def _memory_path(memory, settings: Settings, log: bool) -> Optional[str]:
+    """memory="auto": keep it in runs/memory.json (or YUGAM_MEMORY_FILE) when logs are on."""
+    import os
+    if memory in (None, "off", False):
+        return None
+    if memory == "auto":
+        if not log:
+            return None
+        return os.getenv("YUGAM_MEMORY_FILE") or str(Path(settings.runs_dir) / "memory.json")
+    return str(memory)
 
 
 @dataclass
@@ -24,12 +38,17 @@ class Harness:
     log: RunLog
     policies: PolicyRegistry
     settings: Settings
+    memory: Optional[Memory] = None
+    scene: str = ""
 
     def agent(self, llm: LLMClient, max_steps: int = 40) -> Agent:
-        return Agent(llm, self.tools, self.robot, self.log, max_steps)
+        extra = self.memory.prompt_brief() if self.memory else ""
+        return Agent(llm, self.tools, self.robot, self.log, max_steps, extra_prompt=extra)
 
     def run(self, task: str, llm: LLMClient, max_steps: int = 40) -> AgentResult:
         res = self.agent(llm, max_steps).run(task)
+        if self.memory:
+            self.memory.end_run(task, res.verified_success, [self.robot.spec.name], self.scene)
         return res
 
     def close(self, save_video: bool = True) -> Optional[str]:
@@ -56,7 +75,9 @@ def build(arm: str = "arm6", backend: str = "sim", *, seed: int = 0, chaos_drop:
           assist_grasp: bool = True, keep_out: Optional[list[Box]] = None, use_vlm: bool = False,
           vision: Optional[str] = None,
           settings: Optional[Settings] = None, task_name: str = "", log: bool = True, quiet: bool = False,
-          record: bool = True, require_approval: bool = False, hw_kwargs: Optional[dict] = None) -> Harness:
+          record: bool = True, require_approval: bool = False, hw_kwargs: Optional[dict] = None,
+          memory="auto") -> Harness:
+    """memory: "auto" (saved to runs/memory.json when logs are on), "off", or a file path."""
     settings = settings or Settings.from_env()
     spec = load_arm(arm)
     safety = SafetyConfig(keep_out=list(keep_out or []), require_approval=require_approval)
@@ -79,7 +100,14 @@ def build(arm: str = "arm6", backend: str = "sim", *, seed: int = 0, chaos_drop:
     skills = Skills(robot, runlog, vlm)
     policies = default_policies()
     tools = build_tools(skills, policies)
-    return Harness(robot, skills, tools, runlog, policies, settings)
+    mem = Memory(_memory_path(memory, settings, log),
+                 clock=(lambda: be.world.data.time) if backend == "sim" else None)
+    if record and backend == "sim":
+        mem.frame_clock = lambda: len(be.world.frames)
+    skills.shared_memory = mem
+    add_memory_tools(tools, spec.name, mem,
+                     lambda: ({spec.name: be.holding()}, {spec.name: robot.state()["tool_pos_m"]}))
+    return Harness(robot, skills, tools, runlog, policies, settings, mem, f"{arm} seed {seed}")
 
 
 # ---------------------------------------------------------------------- teams
@@ -98,12 +126,15 @@ class TeamHarness:
     vision_label: str = "off"
     planner_label: str = "mock"
     last_result: object = None
+    memory: Optional[Memory] = None
+    scene: str = ""
 
     def team(self, llms: dict, max_steps: int = 30, max_rounds: int = 80):
         from .team.runner import Team, team_prompt
         members = list(self.robots)
         agents = {n: Agent(llms[n], self.tools[n], self.robots[n], self.log, max_steps, name=n,
-                           extra_prompt=team_prompt(n, members, self.robots[n].spec.base_xyz, self.roles.get(n, "")))
+                           extra_prompt=team_prompt(n, members, self.robots[n].spec.base_xyz, self.roles.get(n, ""))
+                           + ("\n" + self.memory.prompt_brief() if self.memory else ""))
                   for n in members}
         return Team(agents, self.bus, self.board, self.log, max_rounds)
 
@@ -112,6 +143,8 @@ class TeamHarness:
         self.planner_label = "offline rule planners" if llm == "mock" else (model or self.settings.planner_model)
         res = self.team(llms, max_steps).run(task)
         self.last_result = res
+        if self.memory:
+            self.memory.end_run(task, res.success, list(self.robots), self.scene)
         self.log.summary(**res.to_dict())
         return res
 
@@ -131,7 +164,8 @@ class TeamHarness:
                 path = compose(w.frames_by_cam[cams[0]], w.frames_by_cam.get(cams[1]), self.log.captions,
                                str(self.log.dir / "demo"), title="Yugam   two arms hand over a cube",
                                subtitle=f"planner: {self.planner_label}   vision: {self.vision_label}",
-                               arms=list(self.robots), result_text=text, success=ok)
+                               arms=list(self.robots), result_text=text, success=ok,
+                               memory_track=self.memory.timeline if self.memory else None)
             else:
                 path = self.log.video(w.frames)
         w.close()
@@ -154,10 +188,13 @@ def make_team_llms(kind: str, members: list[str], roles: dict, settings: Setting
 def build_team(arms=("arm6", "arm6"), names=("A", "B"), *, gap: float = 0.75, seed: int = 0,
                settings: Optional[Settings] = None, task_name: str = "handover", log: bool = True,
                quiet: bool = False, record: bool = True, chaos_drop: float = 0.0,
-               roles: Optional[dict] = None, vision: str = "mock", polished: bool = False) -> TeamHarness:
-    """vision: "mock" (offline stand in), "nebius" (real vision model) or "off".
-    polished: record front and overhead cameras for the side by side demo video."""
-    """Two arms facing each other across a table, gap meters apart (base to base)."""
+               roles: Optional[dict] = None, vision: str = "mock", polished: bool = False,
+               memory="auto") -> TeamHarness:
+    """Two arms facing each other across a table, gap meters apart (base to base).
+
+    vision: "mock" (offline stand in), "nebius" (real vision model) or "off".
+    polished: record front and overhead cameras for the side by side demo video.
+    memory: "auto" (shared memory saved to runs/memory.json when logs are on), "off", or a file path."""
     import numpy as np
 
     from .robot.sim_mujoco import MujocoWorld, handover_scene
@@ -184,14 +221,22 @@ def build_team(arms=("arm6", "arm6"), names=("A", "B"), *, gap: float = 0.75, se
     bus = MessageBus(list(names), runlog)
     board = TeamBoard(robots, bus)
     hp = (gap / 2, 0.0, 0.22)
+    mem = Memory(_memory_path(memory, settings, log), clock=lambda: world.data.time)
+    if record:
+        mem.frame_clock = lambda: len(world.frames)
+    holding = lambda: ({n: rb.backend.holding() for n, rb in robots.items()},  # noqa: E731
+                       {n: rb.state()["tool_pos_m"] for n, rb in robots.items()})
     skills, tools = {}, {}
     for n, rb in robots.items():
         sk = Skills(rb, runlog, vlm)
+        sk.shared_memory = mem
         skills[n] = sk
         tools[n] = add_team_tools(build_tools(sk, default_policies()), n, sk, bus, board, hp)
+        add_memory_tools(tools[n], n, mem, holding)
     roles = roles or {names[0]: "giver", names[1]: "receiver"}
     return TeamHarness(world, robots, skills, tools, bus, board, runlog, settings, roles, hp,
-                       vision_label=getattr(vlm, "label", "off") if vlm else "off")
+                       vision_label=getattr(vlm, "label", "off") if vlm else "off", memory=mem,
+                       scene=f"handover {arms[0]},{arms[1]} seed {seed}")
 
 
 def make_vision(kind: str, settings: Settings, truth_fn=None):

@@ -37,6 +37,7 @@ DIM = (150, 155, 165)
 GOOD = (110, 215, 140)
 BAD = (255, 110, 110)
 MSG = (255, 214, 102)
+MEM = (140, 200, 255)
 ARM_COLORS = [(100, 170, 255), (255, 160, 80), (200, 140, 255), (120, 220, 220)]
 
 
@@ -119,7 +120,7 @@ class DemoVideo:
         return self.arm_color.get(who.split(" ")[0], DIM)
 
     def frame(self, main: np.ndarray, side: Optional[np.ndarray], lines: list, status: dict,
-              banner: Optional[tuple[str, tuple]] = None) -> np.ndarray:
+              banner: Optional[tuple[str, tuple]] = None, memory: Optional[list] = None) -> np.ndarray:
         img = Image.new("RGB", (W, H), BG)
         d = ImageDraw.Draw(img)
         # top bar
@@ -134,6 +135,15 @@ class DemoVideo:
             img.paste(Image.fromarray(side).resize((SIDE_W, SIDE_H - 50)), (MAIN_W, TOP))
             d.rectangle([MAIN_W + 8, TOP + 8, MAIN_W + 150, TOP + 30], fill=(0, 0, 0))
             d.text((MAIN_W + 14, TOP + 11), "overhead camera", font=self.f_small, fill=TEXT)
+        # shared memory box, bottom left of the front camera
+        if memory:
+            bh = 30 + 19 * len(memory)
+            y0 = H - BOTTOM - bh - 10
+            box = Image.new("RGBA", (500, bh), (10, 12, 16, 200))
+            img.paste(box, (10, y0), box)
+            d.text((22, y0 + 7), "Shared memory (what the arms remember)", font=self.f_small, fill=MEM)
+            for i, line in enumerate(memory):
+                d.text((22, y0 + 27 + 19 * i), line[:62], font=self.f_txt, fill=TEXT)
         # reasoning and messages panel
         py = TOP + SIDE_H - 50
         d.rectangle([MAIN_W, py, W, H - BOTTOM], fill=PANEL)
@@ -168,8 +178,9 @@ class DemoVideo:
 
 def compose(frames_main: list, frames_side: Optional[list], captions: list, out_path: str, *,
             title: str, subtitle: str, arms: list[str], result_text: str = "", success: Optional[bool] = None,
-            fps: float = 18.0, hold_s: float = 3.0) -> str:
-    """Build the demo video. captions = [(frame_index, console line)] from RunLog."""
+            fps: float = 18.0, hold_s: float = 3.0, memory_track: Optional[list] = None) -> str:
+    """Build the demo video. captions = [(frame_index, console line)] from RunLog.
+    memory_track = [(frame_index, lines)] from Memory.timeline, shown as an overlay."""
     if not frames_main:
         raise ValueError("no frames were recorded (record must be on)")
     dv = DemoVideo(title, subtitle, arms)
@@ -180,7 +191,12 @@ def compose(frames_main: list, frames_side: Optional[list], captions: list, out_
     j = 0
     shown: list = []
     n = len(frames_main)
+    mem_track = list(memory_track or [])
+    mi, mem_now = 0, None
     for k in range(n):
+        while mi < len(mem_track) and mem_track[mi][0] <= k:
+            mem_now = mem_track[mi][1]
+            mi += 1
         while j < len(parsed) and parsed[j][0] <= k:
             item = parsed[j][1]
             shown.append(item)
@@ -189,7 +205,7 @@ def compose(frames_main: list, frames_side: Optional[list], captions: list, out_
                 status[who] = what.split(" ")[0].rstrip(":")
             j += 1
         side = frames_side[k] if frames_side and k < len(frames_side) else None
-        out.append(dv.frame(frames_main[k], side, shown, status))
+        out.append(dv.frame(frames_main[k], side, shown, status, memory=mem_now))
     while j < len(parsed):          # anything logged after the last frame
         shown.append(parsed[j][1])
         j += 1
@@ -197,7 +213,9 @@ def compose(frames_main: list, frames_side: Optional[list], captions: list, out_
     if result_text:
         banner = (result_text, GOOD if success else BAD if success is False else DIM)
     last_side = frames_side[-1] if frames_side else None
-    end = dv.frame(frames_main[-1], last_side, shown, {a: "done" for a in arms}, banner)
+    if mem_track:
+        mem_now = mem_track[-1][1]
+    end = dv.frame(frames_main[-1], last_side, shown, {a: "done" for a in arms}, banner, memory=mem_now)
     out += [end] * int(hold_s * fps)
     return write_video(out, out_path, fps)
 

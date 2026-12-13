@@ -155,6 +155,8 @@ The defaults come from the Nebius model page. They were not tried with a real ke
    Team: one loop per arm, plus
      message channel   send_message / wait_for_message
      shared board      team_status (arms, held objects, seen objects, messages)
+     shared memory     where every object was, who holds it, what each arm did,
+                       and what happened in earlier runs (runs/memory.json)
      guards that know where the other arm is
 ```
 
@@ -165,14 +167,41 @@ Tools each arm can call:
 * Looking: `look`, `locate`, `locate_3d`, `describe_scene`, `verify`, `get_robot_info`
 * Doing: `pick`, `place`, `move_to`, `move_joints`, `open_gripper`, `close_gripper`, `go_home`, `run_policy`
 * Team: `send_message`, `wait_for_message`, `team_status`, `present`, `receive`, `check_partner_grip`, `release_and_retreat`
+* Memory: `recall`, `what_did_i_do`, `last_failure`, `past_runs`
+* Recovery: `diagnose`
+* Done: `finish`
 
 Two handover rules come from testing:
 
 * The receiver always finds the cube with its own cameras. It does not trust a position sent in a message. (In a separate test, trusting a position that was 3 cm off worked 5 of 20 times. Checking with its own cameras worked 18 of 20.)
 * The giver lets go only after a camera check that the cube is between the receiver's fingers. Finger width alone is not proof, because fingers can stop at a similar width when they touch the other gripper. The receiver grasps the cube center with its fingers turned 90 degrees from the giver's.
-* `finish`
 
 All positions are in meters in one world frame. Arm A's base is the origin. x points from A toward B, z points up, and the table top is z = 0.
+
+## Memory
+
+All arms in a run share one memory. Nothing in it needs a model, so it works the same offline and with Nebius.
+
+* **Scene memory.** Every `look`, `locate_3d`, `verify` and `diagnose` stores where each object was seen, by which arm and camera, and when. After every action it also notes who holds what. A held object moves with the gripper that holds it. So an arm still knows where the cube is when no camera can see it (for example inside the other gripper). `look` adds `not_seen_now_but_remembered` for such objects.
+* **Episode memory.** Every tool call and its result. `what_did_i_do` lists my last actions. `last_failure` gives the last failed step and whether a later try worked.
+* **Earlier runs.** At the end of a run, a short summary is saved to `runs/memory.json`: the task, the result, each failure with what fixed it, and where the objects ended up. The next run loads it, puts the last 3 runs into each arm's prompt in short form, and `past_runs` and `recall` can read it.
+
+```bash
+yugam memory             # what the arms remember from earlier runs
+yugam memory --clear     # forget all earlier runs
+yugam handover --no-memory
+```
+
+The offline planners use it so you can see it: the giver calls `past_runs` at the start, and the receiver calls `recall` before it takes the cube. In the demo video, a box on the front camera shows what the arms remember at each moment. Set `YUGAM_MEMORY_FILE` in `.env` to keep the file somewhere else. Only the memory file is shared between runs; the camera still checks the table again, because things may have moved.
+
+## What it is built with
+
+* Python 3.10+, NumPy and SciPy for the arm math (forward and inverse kinematics).
+* MuJoCo for the simulator, cameras with color and depth, and rendering (EGL, OSMesa or GLFW).
+* The `openai` Python package pointed at Nebius Token Factory (OpenAI compatible). Planner `Qwen/Qwen3.8-27B`, vision `nvidia/Nemotron-3.5-Super-VL`, both changeable in `.env`.
+* Pillow, imageio and imageio-ffmpeg for camera pictures and the demo video.
+* pytest for tests. Optional: OpenCV for real cameras, LeRobot for the SO-101 arm, ROS 2 for `ros2_control` arms.
+* Plain JSON files for logs and memory. No database.
 
 ## Code map
 
@@ -190,6 +219,7 @@ yugam/
   team/                 message channel, shared board, team runner
   llm/                  Nebius client, offline planners
   policies/             learned or scripted policies (wave, LeRobot template)
+  memory.py             shared scene memory, action history, earlier runs
   harness.py            builds everything for one arm or a team
   video.py              the side by side demo video
   preflight.py          the demo day checks
@@ -250,6 +280,7 @@ Tested here, in simulation:
 * One arm: pick and place, sorting, stacking on 3 to 7 joint arms, verified by the camera.
 * Two arms: handover passes on every combination tried (arm6 with arm6, arm4 with arm7, arm5 with arm6, arm7 with arm7, and more, several seeds each). If the receiver fails, or says it has the cube when it does not, or the vision model does not agree, the giver keeps holding the cube.
 * Recovery: with `--chaos 0.5` the handover and one arm tasks succeeded on every seed tried, after the cube slipped.
+* Memory: a run remembers where the cube ended (on the tray), and the next run loads it and puts it in the prompt. A broken memory file is ignored, not fatal.
 * The demo video and `yugam preflight`, including a wrong model name and a broken `MUJOCO_GL`, against a fake Nebius endpoint.
 * The Nebius client code with a fake endpoint, both with tool calling and with the JSON fallback.
 

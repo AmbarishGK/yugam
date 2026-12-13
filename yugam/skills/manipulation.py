@@ -29,6 +29,7 @@ class Skills:
         self.camera = default_camera
         self.objects: dict[str, Detection] = {}   # objects seen in the latest look
         self.memory: dict[str, Detection] = {}    # last known pose of every object ever seen
+        self.shared_memory = None           # Memory shared by all arms, set by the harness
         self.extra_points: dict[str, list[float]] = {}  # named points found by the VLM
         self._held_height: Optional[float] = None
 
@@ -393,6 +394,9 @@ class Skills:
                            f"and what likely went wrong? Two short sentences.")[:400]
             except Exception as e:  # noqa: BLE001
                 out["vision_says"] = f"vision model failed: {str(e)[:160]}"
+        mem = self.shared_memory
+        if mem is not None:
+            out["memory_says"] = mem.where_was(object_name).get("message")
         out["message"] = f"{object_name} is {out['where']}"
         self.log.event("diagnose", object=object_name, result=out)
         return out

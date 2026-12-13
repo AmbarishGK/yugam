@@ -5,6 +5,7 @@
   yugam models                     list models your Nebius key can use
   yugam video                      one command: the polished side by side demo video (demo.mp4)
   yugam video --chaos 0.5          same, but the gripper drops the cube so you see the recovery
+  yugam memory                     what the arms remember from earlier runs (--clear to forget)
   yugam handover                   main demo: two arms talk and hand a cube over (mock planners)
   yugam handover --llm nebius      same, but each arm is planned by a Nebius model
   yugam demo "put the red cube on the blue tray"     one arm, one task
@@ -85,7 +86,8 @@ def cmd_handover(a) -> int:
     from .harness import build_team
     polished = getattr(a, "polished", False)
     h = build_team(a.arms.split(","), seed=a.seed, gap=a.gap, chaos_drop=a.chaos, record=not a.no_video,
-                   task_name="handover", vision=_vision(a), polished=polished)
+                   task_name="handover", vision=_vision(a), polished=polished,
+                   memory="off" if a.no_memory else "auto")
     try:
         res = h.run(a.task, llm=a.llm, model=a.model, max_steps=a.max_steps)
     finally:
@@ -93,6 +95,35 @@ def cmd_handover(a) -> int:
     print(f"\nResult: {'SUCCESS' if res.success else 'FAILED' if res.success is False else 'NOT CHECKED'}"
           f"   log: {h.log.dir}" + (f"   video: {video}" if video else ""))
     return 0 if res.success else 1
+
+
+def cmd_memory(a) -> int:
+    from pathlib import Path
+
+    from .config import Settings
+    from .memory import Memory
+    s = Settings.from_env()
+    path = Path(os.getenv("YUGAM_MEMORY_FILE") or Path(s.runs_dir) / "memory.json")
+    if a.clear:
+        if path.exists():
+            path.unlink()
+        print(f"Forgot all earlier runs ({path} removed).")
+        return 0
+    m = Memory(str(path))
+    if not m.past:
+        print(f"No earlier runs remembered yet ({path}).")
+        return 0
+    print(f"Earlier runs remembered in {path}:")
+    for r in m.past[-a.last:]:
+        res = {True: "success", False: "failed", None: "not checked"}[r.get("success")]
+        print(f"\n  {r.get('when')}  {r.get('scene', '')}  -> {res}  ({r.get('steps')} steps, "
+              f"{r.get('failures')} failed steps)")
+        for lesson in r.get("lessons", []):
+            print(f"     lesson: {lesson}")
+        objs = ", ".join(f"{n} at {p}" for n, p in (r.get("final_objects") or {}).items() if "tray" not in n)
+        if objs:
+            print(f"     ended with: {objs}")
+    return 0
 
 
 def cmd_video(a) -> int:
@@ -106,7 +137,8 @@ def cmd_video(a) -> int:
 def cmd_demo(a) -> int:
     from .harness import build, make_llm
     vision = "nebius" if a.vlm else _vision(a)
-    h = build(a.arm, seed=a.seed, chaos_drop=a.chaos, vision=vision, record=not a.no_video, task_name=a.task)
+    h = build(a.arm, seed=a.seed, chaos_drop=a.chaos, vision=vision, record=not a.no_video, task_name=a.task,
+              memory="off" if a.no_memory else "auto")
     try:
         res = h.run(a.task, make_llm(a.llm, h.settings, a.model), a.max_steps)
     finally:
@@ -153,6 +185,10 @@ def main(argv=None) -> int:
     pf.set_defaults(fn=cmd_preflight)
     sub.add_parser("check", help="quick check of install, sim and Nebius key").set_defaults(fn=cmd_check)
     sub.add_parser("models", help="list Nebius models").set_defaults(fn=cmd_models)
+    mm = sub.add_parser("memory", help="show what the arms remember from earlier runs")
+    mm.add_argument("--clear", action="store_true", help="forget all earlier runs")
+    mm.add_argument("--last", type=int, default=5)
+    mm.set_defaults(fn=cmd_memory)
 
     def common(sp):
         sp.add_argument("--llm", default="mock", choices=["mock", "nebius"], help="planner (default mock)")
@@ -161,6 +197,7 @@ def main(argv=None) -> int:
         sp.add_argument("--chaos", type=float, default=0.0, help="chance the gripper drops the object (0..1)")
         sp.add_argument("--max-steps", type=int, default=30)
         sp.add_argument("--no-video", action="store_true")
+        sp.add_argument("--no-memory", action="store_true", help="do not read or save runs/memory.json")
         sp.add_argument("--vision", default=None, choices=["mock", "nebius", "off"],
                         help="vision model for second looks and recovery "
                              "(default: mock with --llm mock, nebius with --llm nebius)")

@@ -53,8 +53,11 @@ class MockGiver(_Scripted):
         r = _last_result(messages)
         p = self.phase
         if p == "start":
-            self.phase = "look"
+            self.phase = "memory"
             return self._call("get_robot_info", "Checking my arm.")
+        if p == "memory":
+            self.phase = "look"
+            return self._call("past_runs", "Checking what I remember from earlier runs.")
         if p == "look":
             self.phase = "pick"
             return self._call("look", "Looking at the table.")
@@ -155,8 +158,12 @@ class MockReceiver(_Scripted):
                 self.phase = "done"
                 return self._call("finish", "My partner could not give it to me.", success=False,
                                   summary=f"no handover: {r.get('text') or r.get('message')}")
+            self.phase = "take"
+            return self._call("recall", f"Checking the shared memory: where was the {obj} last seen?",
+                              object_name=obj)
+        if p == "take":
             self.phase = "after_receive"
-            return self._call("receive", "Taking it from my partner.", object_name=obj)
+            return self._call("receive", "Taking it from my partner, with my own camera view.", object_name=obj)
         if p == "after_receive":
             if not r.get("ok"):
                 if self.retries < 1:
