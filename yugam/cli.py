@@ -168,6 +168,25 @@ def cmd_blupe_check(a) -> int:
     return 0 if ok else 1
 
 
+def cmd_serve(a) -> int:
+    from .server import serve
+    serve(a.arms, a.host, a.port, a.seed, a.limits, a.llm, a.backend, a.vision)
+    return 0
+
+
+def cmd_record_demos(a) -> int:
+    from .demos import lerobot_train_hint, record
+    rep = record(a.out, episodes=a.episodes, arms=a.arms, scene="sort", fps=a.fps, chaos=a.chaos,
+                 seed0=a.seed, limits=a.limits, llm=a.llm)
+    print(f"Recorded {rep['episodes']} episodes, {rep['frames']} frames at {rep['fps']} fps, "
+          f"{rep['videos']} videos, {rep['successes']} checked successes.")
+    print(f"Episodes with a slip: {rep['slip_episodes']}   recovery (correction) frames: {rep['recovery_frames']}")
+    print(f"Dataset: {rep['out']}")
+    print("Train ACT on a GPU box (flags depend on the lerobot version, check --help first):")
+    print("  " + lerobot_train_hint(rep["out"]))
+    return 0 if rep["episodes"] else 1
+
+
 def cmd_memory(a) -> int:
     from pathlib import Path
 
@@ -395,6 +414,31 @@ def main(argv=None) -> int:
     bc.add_argument("--arm", default="so101", help="so101, arm6 (YAM-like) or a .urdf path")
     bc.add_argument("--log", default=None, help="write every command to this JSON lines file")
     bc.set_defaults(fn=cmd_blupe_check)
+
+    sv = sub.add_parser("serve", help="web dashboard and HTTP API: send commands, see camera, arm positions "
+                                      "and the action log")
+    sv.add_argument("--arms", default="arm6,arm6", help="two presets for two arms side by side, or one (so101)")
+    sv.add_argument("--host", default="127.0.0.1")
+    sv.add_argument("--port", type=int, default=8765)
+    sv.add_argument("--seed", type=int, default=0)
+    sv.add_argument("--limits", default="blupe", choices=["blupe", "default"])
+    sv.add_argument("--llm", default="mock", choices=["mock", "nebius"], help="planner for /api/task")
+    sv.add_argument("--backend", default="sim", choices=["sim", "blupe"],
+                    help="sim, or blupe (one arm; dry run until the BluPe transport is filled in)")
+    sv.add_argument("--vision", default="mock", choices=["mock", "nebius", "cosmos", "off"])
+    sv.set_defaults(fn=cmd_serve)
+
+    rd = sub.add_parser("record-demos", help="dense sim demos for ACT / DAgger (LeRobot v2.1 layout) with "
+                                             "slip and recovery labels")
+    rd.add_argument("--out", default="runs/demos", help="output folder")
+    rd.add_argument("--episodes", type=int, default=10)
+    rd.add_argument("--arms", default="arm6,arm6", help="two presets (dual station) or one (so101)")
+    rd.add_argument("--fps", type=int, default=10)
+    rd.add_argument("--chaos", type=float, default=0.3, help="chance a held part slips (gives correction data)")
+    rd.add_argument("--seed", type=int, default=0, help="first seed; episode i uses seed + i")
+    rd.add_argument("--limits", default="blupe", choices=["blupe", "default"])
+    rd.add_argument("--llm", default="mock", choices=["mock", "nebius"])
+    rd.set_defaults(fn=cmd_record_demos)
 
     v = sub.add_parser("video", help="one command: polished side by side demo video")
     common(v)

@@ -50,6 +50,7 @@ class Robot:
         self.dt = control_dt
         self.last_limit = None      # LimitReport of the last command (when a speed cap is set)
         self.max_step_deg_seen = 0.0   # largest joint change in any 100 ms window this run
+        self.halt_check = None         # callable -> True while an operator stop is active
 
     # -------------------------------------------------------------- state
     @property
@@ -178,6 +179,8 @@ class Robot:
         """Every dense path goes through here. With a speed cap set (SafetyConfig.blupe), the rate
         limiter splits rows so no joint moves more than the cap in any window, and checks the
         workspace on the path itself. Raises LimitError (and sends nothing) on a workspace breach."""
+        if self.halt_check is not None and self.halt_check():
+            raise LimitError("stopped by the operator (press park or resume)")
         cfg = self.guard.cfg
         if cfg.max_step_deg:
             lim = RateLimiter(cfg.max_step_deg, cfg.step_window_s,

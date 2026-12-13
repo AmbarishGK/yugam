@@ -249,8 +249,10 @@ yugam/
   robot/arm.py          Robot: safe moves, straight line moves, gripper
   robot/sim_mujoco.py   MuJoCo world, one or more arms, cameras
   robot/hardware.py     SO-101 (LeRobot) and ROS 2 backends
+  robot/blupe.py        BluPe runner backend (dry run now, live part waits for their docs)
   perception/           color detector, depth to 3D, multi camera fusion, Nebius vision
   safety/guard.py       safety guard
+  safety/limits.py      rate limiter: max 20 deg per joint in any 100 ms, workspace check on the path
   skills/               pick, place, verify, present, receive, ...
   agent/                tool list, prompts, agent loop
   team/                 message channel, shared board, team runner
@@ -259,6 +261,8 @@ yugam/
   memory.py             shared scene memory, action history, earlier runs
   reasoning.py          reasoning memory: step records, beliefs, lessons, self-review
   dataset.py            export reasoning runs as a LeRobot style dataset
+  demos.py              dense demos for ACT / DAgger with slip and recovery labels
+  server.py             web dashboard and HTTP API (yugam serve)
   rerun_export.py       optional Rerun recording (--rerun)
   mcp_server.py         Yugam as an MCP server (yugam mcp)
   names.py              scene names the agents see (red_part, fixture) and the sim names
@@ -308,10 +312,78 @@ h = build("so101", backend="so101", hw_kwargs={"live": False, "port": "/dev/ttyA
 
 ROS 2: source your ROS 2 setup, then `build("my_arm.urdf", backend="ros2", hw_kwargs={"controller": "/joint_trajectory_controller"})`. The gripper is a hook you still need to wire.
 
+## Track 2: live BluPe stations (branch track2-blupe)
+
+The Track 2 brief: the known scene is "sort industrial parts into bins, then park the arms", the unknown
+scene is "bimanual assembly under obstacle constraints". Runs are live on YAM dual arms or SO-101
+stations through the BluPe runner API, with hard safety caps: Cartesian workspace bounds, and no joint may
+move more than 20 degrees in any 100 ms. Telemetry (cameras, end effector position, action log) must be
+streamed, and the submission is a web dashboard or API that sends commands to the hardware.
+
+What is here for it:
+
+* **Speed cap on every command.** `--limits blupe` (the default for the commands below) passes every joint
+  path through a rate limiter (`yugam/safety/limits.py`). It adds steps so no joint moves more than 20 deg
+  in any 100 ms (we plan to stay under about 19), and it checks the tool against the workspace box on the path
+  itself. A path outside the box is refused and nothing is sent. Set the box from their bounds:
+  `export BLUPE_WORKSPACE="x0,y0,z0,x1,y1,z1"` (meters, arm base frame).
+* **Safe park.** `Robot.park()` opens an empty gripper and goes slowly to the home pose. The planner parks
+  at the end of a sort task.
+* **Known scene practice in sim.**
+  ```bash
+  yugam sort                      # two YAM-like 6 joint arms side by side, each sorts its own parts
+  yugam sort --arms so101         # one SO-101 sorts 3 parts into 2 bins
+  yugam sort --polished --seed 2  # demo video
+  ```
+  The arms use the same perception, recovery (diagnose, look, pick again) and memory as the rest of Yugam.
+* **BluPe backend.** `yugam/robot/blupe.py`. We do not have the BluPe API docs yet, so there are no
+  endpoints in it, on purpose. `BluPeRemoteTransport` lists what we need and has TODO methods to fill in.
+  Until then a dry run transport keeps a virtual arm, logs every command and counts cap breaches:
+  ```bash
+  yugam blupe-check --arm so101 --log runs/blupe_cmds.jsonl   # moves, gripper, park; 0 breaches expected
+  ```
+  `BluPeArm` checks the cap a second time just before sending, so a bad path is refused even if
+  something above it is wrong.
+* **Dashboard and HTTP API.** `yugam serve` then open http://127.0.0.1:8765. Live camera, end effector
+  xyz and joints for each arm, fastest joint speed seen, the action log (every tool call, result and
+  planner note), and buttons: run task, park, STOP, resume, and a box to send any tool command.
+  API: `GET /api/state`, `GET /api/frame.jpg`, `GET /api/log?since=N`, `GET /api/tools`,
+  `POST /api/command {"arm","tool","args"}`, `POST /api/task {"task"}`, `POST /api/park`,
+  `POST /api/stop`, `POST /api/resume`. STOP refuses all new motion at once until park or resume.
+  It listens on 127.0.0.1. If you open it to the network, set `YUGAM_API_TOKEN` and send it as the
+  `X-Yugam-Token` header on every POST.
+* **ACT / DAgger path.**
+  ```bash
+  yugam record-demos --episodes 50 --chaos 0.3 --out runs/demos
+  ```
+  records dense demos (10 fps) in the LeRobot v2.1 layout: camera video, joint state of every arm,
+  action = next joint state, and labels: `label.tool` (the skill running), `label.slip` (the frame the
+  part slipped) and `label.recovery` (from a failure until the next camera checked success: the agent
+  correcting itself). The recovery frames are the DAgger style correction data. `yugam export-dataset`
+  (one row per action, with the reasoning text) stays for reasoning models.
+
+Train ACT on a Nebius GPU (not run yet; flags change between lerobot versions, check `--help` first):
+
+```bash
+# on a Nebius GPU VM (one GPU is enough: ACT is a small model)
+pip install lerobot            # needs a recent Python and PyTorch with CUDA
+rsync -a runs/demos/ gpu-box:~/demos/
+lerobot-train --policy.type=act --dataset.repo_id=local/yugam_demos --dataset.root=~/demos \
+  --steps=20000 --batch_size=8 --output_dir=outputs/act_yugam --policy.device=cuda
+```
+
+Then run the trained policy on our side and send its joint targets through the same rate limiter and
+BluPe backend. When the policy fails, the agent takes over (recovery), those episodes are recorded, and
+you train again: that loop is DAgger in spirit.
+
+Still needed from the organizers before a live run: the BluPe API docs (address, WebSocket or HTTP,
+auth, command and state messages, units, joint order, send rate, cameras, start, stop and emergency
+stop), the workspace bounds in numbers, and the YAM arm model (URDF, joint names and limits, gripper).
+
 ## Hackathon tracks
 
 * **Track 1, agentic harness:** this whole repo, shown on an industrial part transfer. Planning model, tool calling, sim, perception, safety, and two arms that coordinate through messages and shared vision.
-* **Track 2, industrial policies:** `yugam bench` gives success rates over seeds, arm types and drop rates. Plug a trained policy into `policies/` and compare it with the model planner on the same tasks.
+* **Track 2, industrial policies:** see the Track 2 section above (BluPe speed cap, sort scene, dashboard, ACT demos). `yugam bench` gives success rates over seeds, arm types and drop rates.
 * **Track 3, humanoid benchmark:** not covered. The arm model, safety guard and agent loop could drive one humanoid arm, but there is no Unity link.
 
 ## Optional: Rerun recording
