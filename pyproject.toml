@@ -23,6 +23,7 @@ dependencies = [
 dev = ["pytest>=8"]
 camera = ["opencv-python>=4.8"]
 viewer = ["rerun-sdk>=0.20"]
+dataset = ["pyarrow>=14"]
 so101 = ["lerobot[feetech]", "opencv-python>=4.8"]
 
 [project.scripts]

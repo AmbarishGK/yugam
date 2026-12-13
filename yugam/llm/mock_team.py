@@ -43,6 +43,19 @@ def _last_result(messages) -> dict:
     return {}
 
 
+def _has_tool(tools, name: str) -> bool:
+    return any((t.get("function") or {}).get("name") == name for t in (tools or []))
+
+
+def grip_from_lessons(r: dict) -> tuple[str, str]:
+    """Grip to use, and the reason, from a lessons_for result."""
+    for les in r.get("lessons") or []:
+        g = (les.get("advice") or {}).get("grip")
+        if g:
+            return g, f"A lesson from my self-review ({les.get('confidence', 0):.2f} sure) says: {les['text']}"
+    return "normal", "No lesson about this grasp yet, so a normal grip."
+
+
 class _Scripted(LLMClient):
     native_tools = True
 
@@ -51,6 +64,9 @@ class _Scripted(LLMClient):
         self.phase = "start"
         self.retries = 0
         self.rescues = 0
+        self.grip = "normal"
+        self.grip_why = ""
+        self.lesson_checked = False
 
     def _call(self, name, content="", **args) -> AssistantTurn:
         return AssistantTurn(content=content, tool_calls=[ToolCall(name, args)])
@@ -67,9 +83,14 @@ class MockGiver(_Scripted):
         if p == "start":
             self.phase = "memory"
             return self._call("get_robot_info", "Checking my arm.")
+        reasoning = _has_tool(tools, "lessons_for")
         if p == "memory":
-            self.phase = "look"
+            self.phase = "belief" if reasoning else "look"
             return self._call("past_runs", "Checking what I remember from earlier runs.")
+        if p == "belief":
+            self.phase = "look"
+            return self._call("what_do_i_believe", f"Before I act: how sure am I where the {obj} is?",
+                              object_name=obj)
         if p == "look":
             self.phase = "pick"
             return self._call("look", "Looking at the table.")
@@ -79,8 +100,21 @@ class MockGiver(_Scripted):
                 self.phase = "end"
                 self.phase = "done"
                 return self._call("finish", f"I cannot see {obj}.", success=False, summary=f"{obj} not visible")
+            if reasoning and not self.lesson_checked:
+                self.lesson_checked = True
+                self.phase = "lesson_pick"
+                return self._call("lessons_for", f"I can see the {obj}. Do earlier runs teach me anything about "
+                                  f"grasping it?", object_name=obj, action="grasp")
             self.phase = "after_pick"
+            if reasoning:
+                return self._call("pick", f"Picking {obj} with a {self.grip} grip. {self.grip_why} "
+                                  f"I expect to hold it after the lift.", object_name=obj, grip=self.grip)
             return self._call("pick", f"Picking {obj}.", object_name=obj)
+        if p == "lesson_pick":
+            self.grip, self.grip_why = grip_from_lessons(r)
+            self.phase = "after_pick"
+            return self._call("pick", f"Picking {obj} with a {self.grip} grip. {self.grip_why} "
+                              f"I expect to hold it after the lift.", object_name=obj, grip=self.grip)
         if p == "after_pick":
             if not r.get("ok"):
                 if self.retries < 2:
@@ -173,6 +207,17 @@ class MockReceiver(_Scripted):
             self.phase = "take"
             return self._call("recall", f"Checking the shared memory: where was the {obj} last seen?",
                               object_name=obj)
+        reasoning = _has_tool(tools, "lessons_for")
+        if p == "take" and reasoning and not self.lesson_checked:
+            self.lesson_checked = True
+            self.phase = "take_lesson"
+            return self._call("lessons_for", f"Before I grasp the {obj}: what did earlier runs teach me?",
+                              object_name=obj, action="grasp")
+        if p == "take_lesson":
+            self.grip, self.grip_why = grip_from_lessons(r)
+            self.phase = "after_receive"
+            return self._call("receive", f"Taking it from my partner with a {self.grip} grip. {self.grip_why} "
+                              f"I expect to hold it.", object_name=obj, grip=self.grip)
         if p == "take":
             self.phase = "after_receive"
             return self._call("receive", "Taking it from my partner, with my own camera view.", object_name=obj)
@@ -181,6 +226,8 @@ class MockReceiver(_Scripted):
                 if self.retries < 1:
                     self.retries += 1
                     self.phase = "after_receive"
+                    if self.lesson_checked:
+                        return self._call("receive", "Missed it, trying again.", object_name=obj, grip=self.grip)
                     return self._call("receive", "Missed it, trying again.", object_name=obj)
                 self.phase = "done"
                 return self._call("send_message", "I could not take it.", to=self.partner,

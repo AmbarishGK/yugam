@@ -34,6 +34,7 @@ class ToolRegistry:
     def __init__(self):
         self.tools: dict[str, Tool] = {}
         self.finished: Optional[dict] = None
+        self.thought: str = ""   # planner text of the current turn
 
     def add(self, name, description, parameters, fn):
         self.tools[name] = Tool(name, description, parameters, fn)
@@ -95,8 +96,10 @@ def build_tools(skills: Skills, policies: Optional[PolicyRegistry] = None) -> To
     reg.add("pick",
             "Pick up an object by name (from look). Opens gripper, hovers, goes down, grasps and lifts. "
             "Returns ok=false if the gripper is empty after lifting.",
-            _obj({"object_name": {"type": "string"}}, ["object_name"]),
-            lambda object_name: skills.pick(object_name))
+            _obj({"object_name": {"type": "string"}, "grip": {"type": "string", "enum": ["normal", "firm"],
+                           "description": "normal (default) or firm: squeezes harder and holds better. "
+                                          "Use firm when a lesson says this object slipped before."}}, ["object_name"]),
+            lambda object_name, grip="normal": skills.pick(object_name, grip))
 
     reg.add("place",
             "Place the held object on a target: a tray or cube name, or a position [x, y, z] in meters.",

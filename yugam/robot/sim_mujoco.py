@@ -452,6 +452,7 @@ class MujocoArm(ArmBackend):
         self.tool_bid = m.body(f"{p}tool").id
         self._held: Optional[str] = None
         self._drop_pending = False
+        self.firm_grip = False      # set by pick / receive with grip="firm"
         self.sim_time_moving = 0.0
 
 
@@ -549,7 +550,9 @@ class MujocoArm(ArmBackend):
                 self._held = name
                 if self.world.assist_grasp:
                     self._attach_weld(name)
-                if (self.world.chaos_drop > 0 and self.world.chaos_drops_left > 0
+                # --chaos: the grasp may slip on the next move. A firm grip (grip="firm") squeezes
+                # harder, which in the sim stops this injected slip. On real hardware: more grip force.
+                if (self.world.chaos_drop > 0 and self.world.chaos_drops_left > 0 and not self.firm_grip
                         and self.world.rng.random() < self.world.chaos_drop):
                     self._drop_pending = True
                 return

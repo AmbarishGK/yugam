@@ -126,7 +126,25 @@ class Skills:
         return np.asarray(r["position_m"], float), det, r["name"]
 
     # ------------------------------------------------------------ motion skills
-    def pick(self, object_name: str) -> dict:
+    def _set_grip(self, grip: str) -> Optional[str]:
+        if grip not in ("normal", "firm"):
+            return f"grip must be normal or firm, not {grip!r}"
+        if hasattr(self.robot.backend, "firm_grip"):
+            self.robot.backend.firm_grip = grip == "firm"
+        return None
+
+    def pick(self, object_name: str, grip: str = "normal") -> dict:
+        err = self._set_grip(grip)
+        if err:
+            return {"ok": False, "message": err}
+        try:
+            out = self._pick(object_name)
+        finally:
+            self._set_grip("normal")
+        out["grip"] = grip
+        return out
+
+    def _pick(self, object_name: str) -> dict:
         rb = self.robot
         if rb.spec.gripper is None:
             return {"ok": False, "message": "this arm has no gripper"}
@@ -273,9 +291,20 @@ class Skills:
                 "tool_pos_m": [round(x, 4) for x in rb.kin.tcp(rb.joints())],
                 "object_seen_at_m": seen.get("position_m")}
 
-    def receive(self, object_name: str) -> dict:
+    def receive(self, object_name: str, grip: str = "normal") -> dict:
         """Take an object that another arm is holding: find it with the cameras, come in from the
         side with fingers vertical, and close."""
+        err = self._set_grip(grip)
+        if err:
+            return {"ok": False, "message": err}
+        try:
+            out = self._receive(object_name)
+        finally:
+            self._set_grip("normal")
+        out["grip"] = grip
+        return out
+
+    def _receive(self, object_name: str) -> dict:
         rb = self.robot
         if rb.backend.holding():
             return {"ok": False, "message": f"already holding {rb.backend.holding()}"}

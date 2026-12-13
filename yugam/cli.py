@@ -6,6 +6,9 @@
   yugam video                      one command: the polished side by side demo video (demo.mp4)
   yugam video --chaos 0.5          same, but the gripper drops the cube so you see the recovery
   yugam memory                     what the arms remember from earlier runs (--clear to forget)
+  yugam learn                      reasoning memory demo: run 1 slips and learns a lesson, run 2 uses it
+  yugam handover --reasoning       any run with step records, beliefs, lessons and self-review
+  yugam export-dataset --out ds    reasoning runs as a LeRobot style dataset with reasoning fields
   yugam handover                   main demo: industrial cell, arm A hands a part to arm B for the fixture
   yugam handover --scene cubes     the plain cube version (fallback)
   yugam handover --llm nebius      same, but each arm is planned by a Nebius model
@@ -95,7 +98,8 @@ def cmd_handover(a) -> int:
     polished = getattr(a, "polished", False)
     h = build_team(a.arms.split(","), seed=a.seed, gap=a.gap, chaos_drop=a.chaos, record=not a.no_video,
                    task_name="handover", vision=_vision(a), polished=polished,
-                   memory="off" if a.no_memory else "auto", scene=a.scene)
+                   memory="off" if a.no_memory else "auto", scene=a.scene,
+                   reasoning=getattr(a, "reasoning", False))
     task = a.task or (CELL_TASK if a.scene == "cell" else HANDOVER_TASK)
     try:
         res = h.run(task, llm=a.llm, model=a.model, max_steps=a.max_steps)
@@ -103,6 +107,8 @@ def cmd_handover(a) -> int:
         video = h.close(save_video=not a.no_video, rerun=getattr(a, "rerun", False))
     print(f"\nResult: {'SUCCESS' if res.success else 'FAILED' if res.success is False else 'NOT CHECKED'}"
           f"   log: {h.log.dir}" + (f"   video: {video}" if video else ""))
+    if h.last_review:
+        _print_review(h.last_review, h.memory.display)
     if h.rerun_path:
         print(f"Rerun recording: {h.rerun_path}   open it with: rerun {h.rerun_path}")
     return 0 if res.success else 1
@@ -121,6 +127,18 @@ def cmd_memory(a) -> int:
         print(f"Forgot all earlier runs ({path} removed).")
         return 0
     m = Memory(str(path))
+    try:
+        extra = json.loads(path.read_text()) if path.exists() else {}
+    except Exception:  # noqa: BLE001
+        extra = {}
+    if extra.get("lessons"):
+        print(f"Lessons from self-review in {path} (confidence 0..1):")
+        for x in sorted(extra["lessons"], key=lambda x: -x.get("confidence", 0)):
+            print(f"  {x.get('confidence', 0):.2f}  {x['text']}  (helped {x.get('worked', 0)}, "
+                  f"did not help {x.get('failed', 0)})")
+        for r in extra.get("reviews", [])[-2:]:
+            print(f"  last review: {r.get('summary')}")
+        print()
     if not m.past:
         print(f"No earlier runs remembered yet ({path}).")
         return 0
@@ -137,6 +155,73 @@ def cmd_memory(a) -> int:
     return 0
 
 
+def _print_review(rev: dict, show=lambda x: x) -> None:
+    print("Self-review: " + show(rev["summary"]))
+    for x in rev.get("surprises", [])[:3]:
+        print("   surprise: " + show(x))
+    for x in rev.get("new_lessons", []):
+        print("   new lesson: " + show(x))
+    for x in rev.get("confirmed", []):
+        print("   lesson helped: " + show(x))
+    for x in rev.get("weakened", []):
+        print("   lesson did not help: " + show(x))
+
+
+def cmd_learn(a) -> int:
+    """Run 1 has a slippery grasp and writes a lesson in its self-review. Run 2 reads it and uses it."""
+    from pathlib import Path
+
+    from .config import Settings
+    from .harness import build_team
+    s = Settings.from_env()
+    path = Path(a.memory_file or Path(s.runs_dir) / "learn_memory.json")
+    if path.exists() and not a.keep:
+        path.unlink()
+    task = a.task or (CELL_TASK if a.scene == "cell" else HANDOVER_TASK)
+    rows = []
+    for run in range(1, a.runs + 1):
+        print(f"\n=== Run {run} of {a.runs} (chaos {a.chaos}: the first grasp in a run slips unless it is firm) ===")
+        h = build_team(a.arms.split(","), seed=a.seed, chaos_drop=a.chaos, record=a.video, polished=a.video,
+                       task_name=f"learn-run{run}", quiet=not a.verbose, memory=str(path), scene=a.scene,
+                       vision=_vision(a), reasoning=True)
+        try:
+            res = h.run(task, llm=a.llm, model=a.model, max_steps=a.max_steps)
+        finally:
+            video = h.close(save_video=a.video)
+        rev, rm, show = h.last_review or {}, h.memory.reasoning, h.memory.display
+        used = [x for x in rm.lessons if x["id"] in rm.used_lessons]
+        print(f"Result: {'SUCCESS' if res.success else 'FAILED'}   log: {h.log.dir}"
+              + (f"   video: {video}" if video else ""))
+        _print_review(rev, show)
+        rows.append((run, res.success, len(rev.get("surprises", [])), rev.get("summary", ""),
+                     show(used[0]["short"]) if used else "-"))
+    print("\nWhat changed between runs")
+    print(f"  {'run':4s} {'result':8s} {'surprises':10s} lesson used before acting")
+    for run, ok, n, _, les in rows:
+        print(f"  {run:<4d} {'SUCCESS' if ok else 'FAILED':8s} {n:<10d} {les}")
+    final = sorted(rm.lessons, key=lambda x: -x["confidence"])[:3]
+    if final:
+        print("\nLessons now (confidence goes up when a lesson helps, down when it does not):")
+        for x in final:
+            print(f"  {x['confidence']:.2f}  {show(x['text'])}  (helped {x.get('worked', 0)}, "
+                  f"did not help {x.get('failed', 0)})")
+    print(f"\nMemory file: {path}   step records: {s.runs_dir}/*learn-run*/reasoning/steps.jsonl")
+    print("Next: yugam export-dataset --out runs/dataset")
+    return 0 if rows and rows[-1][1] else 1
+
+
+def cmd_export_dataset(a) -> int:
+    from .config import Settings
+    from .dataset import export
+    s = Settings.from_env()
+    info = export(a.runs_dir or s.runs_dir, a.out, fps=a.fps)
+    print(f"Wrote {info['episodes']} episodes, {info['frames']} steps, {info['videos']} videos from "
+          f"{info['runs']} runs to {info['out']} ({info['format']}).")
+    print("Layout follows LeRobot v2.1 (meta/info.json, data/, videos/), with reasoning.* columns. "
+          "Not yet checked with the lerobot loader.")
+    return 0
+
+
 def cmd_video(a) -> int:
     a.polished = True
     a.no_video = False
@@ -149,12 +234,14 @@ def cmd_demo(a) -> int:
     from .harness import build, make_llm
     vision = "nebius" if a.vlm else _vision(a)
     h = build(a.arm, seed=a.seed, chaos_drop=a.chaos, vision=vision, record=not a.no_video, task_name=a.task,
-              memory="off" if a.no_memory else "auto")
+              memory="off" if a.no_memory else "auto", reasoning=a.reasoning)
     try:
         res = h.run(a.task, make_llm(a.llm, h.settings, a.model), a.max_steps)
     finally:
         video = h.close(save_video=not a.no_video)
     print(f"\nResult: verified={res.verified_success}   log: {res.run_dir}" + (f"   video: {video}" if video else ""))
+    if h.last_review:
+        _print_review(h.last_review)
     return 0 if res.verified_success else 1
 
 
@@ -164,7 +251,7 @@ def cmd_bench(a) -> int:
     for arms in a.teams.split(";"):
         for seed in range(a.seeds):
             h = build_team(arms.split(","), seed=seed, quiet=True, log=False, record=False, chaos_drop=a.chaos,
-                           scene=a.scene)
+                           scene=a.scene, reasoning=a.reasoning)
             r = h.run(CELL_TASK if a.scene == "cell" else HANDOVER_TASK, llm=a.llm, model=a.model)
             h.close(save_video=False)
             rows.append(("handover " + arms, seed, bool(r.success)))
@@ -218,6 +305,8 @@ def main(argv=None) -> int:
         sp.add_argument("--max-steps", type=int, default=30)
         sp.add_argument("--no-video", action="store_true")
         sp.add_argument("--no-memory", action="store_true", help="do not read or save runs/memory.json")
+        sp.add_argument("--reasoning", action="store_true",
+                        help="reasoning memory: step records, beliefs, lessons and a self-review after the run")
         sp.add_argument("--vision", default=None, choices=["mock", "nebius", "cosmos", "off"],
                         help="vision model for second looks and recovery; cosmos = NVIDIA Cosmos 3 "
                              "Reasoner (needs COSMOS_BASE_URL or NVIDIA_API_KEY) "
@@ -262,7 +351,27 @@ def main(argv=None) -> int:
     b.add_argument("--chaos", type=float, default=0.0)
     b.add_argument("--scene", default="cell", choices=["cell", "cubes"])
     b.add_argument("--json", action="store_true")
+    b.add_argument("--reasoning", action="store_true", help="turn on the reasoning memory for the team runs")
     b.set_defaults(fn=cmd_bench)
+
+    ln = sub.add_parser("learn", help="reasoning memory demo: run 1 slips and writes a lesson, run 2 uses it")
+    common(ln)
+    ln.set_defaults(chaos=1.0)
+    ln.add_argument("--runs", type=int, default=2)
+    ln.add_argument("--arms", default="arm6,arm6")
+    ln.add_argument("--scene", default="cell", choices=["cell", "cubes"])
+    ln.add_argument("--task", default=None)
+    ln.add_argument("--video", action="store_true", help="save a polished video of each run")
+    ln.add_argument("--verbose", action="store_true", help="print every step")
+    ln.add_argument("--keep", action="store_true", help="keep lessons from earlier learn sessions")
+    ln.add_argument("--memory-file", default=None, help="default runs/learn_memory.json")
+    ln.set_defaults(fn=cmd_learn)
+
+    ex = sub.add_parser("export-dataset", help="reasoning runs as a LeRobot style dataset with reasoning fields")
+    ex.add_argument("--out", default="runs/dataset")
+    ex.add_argument("--runs-dir", default=None, help="default runs/")
+    ex.add_argument("--fps", type=int, default=1)
+    ex.set_defaults(fn=cmd_export_dataset)
 
     a = p.parse_args(argv)
     return a.fn(a)

@@ -63,8 +63,10 @@ def add_team_tools(reg: ToolRegistry, me: str, skills: Skills, bus: MessageBus, 
             "Receiver: find the object another arm is holding with YOUR OWN camera view (do not use positions "
             "from messages), reach its center from the side with fingers turned 90 degrees to the giver's, "
             "and close. Returns ok=true if you now hold it.",
-            _obj({"object_name": {"type": "string"}}, ["object_name"]),
-            lambda object_name: skills.receive(object_name))
+            _obj({"object_name": {"type": "string"}, "grip": {"type": "string", "enum": ["normal", "firm"],
+                           "description": "normal (default) or firm: squeezes harder and holds better. "
+                                          "Use firm when a lesson says this object slipped before."}}, ["object_name"]),
+            lambda object_name, grip="normal": skills.receive(object_name, grip))
     def check_partner_grip(object_name: str, partner: Optional[str] = None):
         name = partner or (others[0] if others else None)
         if name not in board.robots:

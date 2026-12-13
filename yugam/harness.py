@@ -8,7 +8,7 @@ from typing import Optional
 from .agent.loop import Agent, AgentResult
 from .agent.tools import ToolRegistry, build_tools
 from .config import Settings
-from .llm.client import LLMClient
+from .llm.client import LLMClient, NebiusClient
 from .policies.base import PolicyRegistry, default_policies
 from .robot.arm import Robot
 from .robot.spec import load_arm
@@ -40,6 +40,7 @@ class Harness:
     settings: Settings
     memory: Optional[Memory] = None
     scene: str = ""
+    last_review: Optional[dict] = None
 
     def agent(self, llm: LLMClient, max_steps: int = 40) -> Agent:
         extra = self.memory.prompt_brief() if self.memory else ""
@@ -47,6 +48,9 @@ class Harness:
 
     def run(self, task: str, llm: LLMClient, max_steps: int = 40) -> AgentResult:
         res = self.agent(llm, max_steps).run(task)
+        if self.memory and self.memory.reasoning is not None:
+            real = isinstance(llm, NebiusClient)
+            self.last_review = self.memory.reasoning.review(task, res.verified_success, llm if real else None)
         if self.memory:
             self.memory.end_run(task, res.verified_success, [self.robot.spec.name], self.scene)
         return res
@@ -76,8 +80,9 @@ def build(arm: str = "arm6", backend: str = "sim", *, seed: int = 0, chaos_drop:
           vision: Optional[str] = None,
           settings: Optional[Settings] = None, task_name: str = "", log: bool = True, quiet: bool = False,
           record: bool = True, require_approval: bool = False, hw_kwargs: Optional[dict] = None,
-          memory="auto") -> Harness:
-    """memory: "auto" (saved to runs/memory.json when logs are on), "off", or a file path."""
+          memory="auto", reasoning: bool = False) -> Harness:
+    """memory: "auto" (saved to runs/memory.json when logs are on), "off", or a file path.
+    reasoning: step records, beliefs, lessons and self-review (see yugam/reasoning.py)."""
     settings = settings or Settings.from_env()
     spec = load_arm(arm)
     safety = SafetyConfig(keep_out=list(keep_out or []), require_approval=require_approval)
@@ -107,6 +112,18 @@ def build(arm: str = "arm6", backend: str = "sim", *, seed: int = 0, chaos_drop:
     skills.shared_memory = mem
     add_memory_tools(tools, spec.name, mem,
                      lambda: ({spec.name: be.holding()}, {spec.name: robot.state()["tool_pos_m"]}))
+    if reasoning:
+        from .reasoning import ReasoningMemory, add_reasoning_tools
+        rm = ReasoningMemory(mem)
+        mem.reasoning = rm
+        if log:
+            rm.out_dir = runlog.dir / "reasoning"
+            rm.out_dir.mkdir(parents=True, exist_ok=True)
+        if backend == "sim":
+            rm.frame_fn = lambda arm: be.render("front", 320, 240)  # noqa: E731
+        rm.state_fn = lambda arm: {k: robot.state()[k]  # noqa: E731
+                                   for k in ("joints_deg", "tool_pos_m", "gripper_width_m", "holding")}
+        add_reasoning_tools(tools, spec.name, rm)
     return Harness(robot, skills, tools, runlog, policies, settings, mem, f"{arm} seed {seed}")
 
 
@@ -131,6 +148,7 @@ class TeamHarness:
     title: str = "Yugam   two arms hand over a cube"
     scene_note: str = ""
     rerun_path: Optional[str] = None
+    last_review: Optional[dict] = None
 
     def team(self, llms: dict, max_steps: int = 30, max_rounds: int = 80):
         from .team.runner import Team, team_prompt
@@ -147,6 +165,9 @@ class TeamHarness:
         self.planner_label = "offline rule planners" if llm == "mock" else (model or self.settings.planner_model)
         res = self.team(llms, max_steps).run(task)
         self.last_result = res
+        if self.memory and self.memory.reasoning is not None:
+            review_llm = None if llm == "mock" else make_llm(llm, self.settings, model)
+            self.last_review = self.memory.reasoning.review(task, res.success, review_llm)
         if self.memory:
             self.memory.end_run(task, res.success, list(self.robots), self.scene)
         self.log.summary(**res.to_dict())
@@ -179,7 +200,9 @@ class TeamHarness:
                                str(self.log.dir / "demo"), title=self.title,
                                subtitle=f"planner: {self.planner_label}   vision: {self.vision_label}",
                                arms=list(self.robots), result_text=text, success=ok,
-                               memory_track=self.memory.timeline if self.memory else None)
+                               memory_track=self.memory.timeline if self.memory else None,
+                               memory_title=("Reasoning memory (what the arms remember and learned)"
+                                             if self.memory and self.memory.reasoning is not None else None))
             else:
                 path = self.log.video(w.frames)
         w.close()
@@ -212,13 +235,14 @@ def build_team(arms=("arm6", "arm6"), names=("A", "B"), *, gap: float = 0.75, se
                settings: Optional[Settings] = None, task_name: str = "handover", log: bool = True,
                quiet: bool = False, record: bool = True, chaos_drop: float = 0.0,
                roles: Optional[dict] = None, vision: str = "mock", polished: bool = False,
-               memory="auto", scene: str = "cubes") -> TeamHarness:
+               memory="auto", scene: str = "cubes", reasoning: bool = False) -> TeamHarness:
     """Two arms facing each other across a table, gap meters apart (base to base).
 
     vision: "mock" (offline stand in), "nebius" (real vision model) or "off".
     polished: record front and overhead cameras for the side by side demo video.
     memory: "auto" (shared memory saved to runs/memory.json when logs are on), "off", or a file path.
-    scene: "cubes" (plain table) or "cell" (industrial cell: conveyor, part, fixture; same physics)."""
+    scene: "cubes" (plain table) or "cell" (industrial cell: conveyor, part, fixture; same physics).
+    reasoning: turn on the reasoning memory (step records, beliefs, lessons, self-review). Needs memory."""
     import numpy as np
 
     from .names import NameMap, apply_names
@@ -254,6 +278,18 @@ def build_team(arms=("arm6", "arm6"), names=("A", "B"), *, gap: float = 0.75, se
         mem.frame_clock = lambda: len(world.frames)
     holding = lambda: ({n: rb.backend.holding() for n, rb in robots.items()},  # noqa: E731
                        {n: rb.state()["tool_pos_m"] for n, rb in robots.items()})
+    rm = None
+    if reasoning:
+        from .reasoning import ReasoningMemory
+        rm = ReasoningMemory(mem)
+        mem.reasoning = rm
+        if log:
+            rm.out_dir = runlog.dir / "reasoning"
+            rm.out_dir.mkdir(parents=True, exist_ok=True)
+        cam = "front"
+        rm.frame_fn = lambda arm: world.render(cam, 320, 240)  # noqa: E731
+        rm.state_fn = lambda arm: {k: robots[arm].state()[k]  # noqa: E731
+                                   for k in ("joints_deg", "tool_pos_m", "gripper_width_m", "holding")}
     skills, tools = {}, {}
     for n, rb in robots.items():
         sk = Skills(rb, runlog, vlm)
@@ -261,6 +297,9 @@ def build_team(arms=("arm6", "arm6"), names=("A", "B"), *, gap: float = 0.75, se
         skills[n] = sk
         tools[n] = add_team_tools(build_tools(sk, default_policies()), n, sk, bus, board, hp)
         add_memory_tools(tools[n], n, mem, holding)
+        if rm is not None:
+            from .reasoning import add_reasoning_tools
+            add_reasoning_tools(tools[n], n, rm)
         if sc.names:
             apply_names(tools[n], NameMap(sc.names))
     if sc.names:

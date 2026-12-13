@@ -111,8 +111,10 @@ def parse_caption(text: str) -> Optional[tuple[str, str, tuple, str]]:
 
 
 class DemoVideo:
-    def __init__(self, title: str, subtitle: str, arms: list[str]):
+    def __init__(self, title: str, subtitle: str, arms: list[str],
+                 memory_title: str = "Shared memory (what the arms remember)"):
         self.title, self.subtitle = title, subtitle
+        self.memory_title = memory_title
         self.arm_color = {a: ARM_COLORS[i % len(ARM_COLORS)] for i, a in enumerate(arms)}
         self.f_title, self.f_sub, self.f_txt, self.f_small = _font(24), _font(15), _font(15), _font(13)
 
@@ -141,7 +143,7 @@ class DemoVideo:
             y0 = H - BOTTOM - bh - 10
             box = Image.new("RGBA", (500, bh), (10, 12, 16, 200))
             img.paste(box, (10, y0), box)
-            d.text((22, y0 + 7), "Shared memory (what the arms remember)", font=self.f_small, fill=MEM)
+            d.text((22, y0 + 7), self.memory_title, font=self.f_small, fill=MEM)
             for i, line in enumerate(memory):
                 d.text((22, y0 + 27 + 19 * i), line[:62], font=self.f_txt, fill=TEXT)
         # reasoning and messages panel
@@ -178,12 +180,13 @@ class DemoVideo:
 
 def compose(frames_main: list, frames_side: Optional[list], captions: list, out_path: str, *,
             title: str, subtitle: str, arms: list[str], result_text: str = "", success: Optional[bool] = None,
-            fps: float = 18.0, hold_s: float = 3.0, memory_track: Optional[list] = None) -> str:
+            fps: float = 18.0, hold_s: float = 3.0, memory_track: Optional[list] = None,
+            memory_title: Optional[str] = None) -> str:
     """Build the demo video. captions = [(frame_index, console line)] from RunLog.
     memory_track = [(frame_index, lines)] from Memory.timeline, shown as an overlay."""
     if not frames_main:
         raise ValueError("no frames were recorded (record must be on)")
-    dv = DemoVideo(title, subtitle, arms)
+    dv = DemoVideo(title, subtitle, arms, **({"memory_title": memory_title} if memory_title else {}))
     parsed = [(i, parse_caption(t)) for i, t in captions]
     parsed = [(i, p) for i, p in parsed if p]
     status = {a: "starting" for a in arms}

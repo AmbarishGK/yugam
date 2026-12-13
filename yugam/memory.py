@@ -43,6 +43,7 @@ class Memory:
         self.frame_clock: Optional[Callable[[], int]] = None
         self.past: list[dict] = self._load()
         self.display: Callable = lambda x: x     # turns sim names into the names agents see
+        self.reasoning = None   # ReasoningMemory when --reasoning is on
 
     # ------------------------------------------------------------------ file
     def _load(self) -> list[dict]:
@@ -59,7 +60,16 @@ class Memory:
             return
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"runs": self.past[-self.keep_runs:]}, indent=1))
+        data = {}
+        if self.path.exists():   # keep other keys (lessons, reviews) even when reasoning is off
+            try:
+                data = json.loads(self.path.read_text())
+            except Exception:  # noqa: BLE001
+                data = {}
+        data["runs"] = self.past[-self.keep_runs:]
+        if self.reasoning is not None:
+            data.update(self.reasoning.extra())
+        tmp.write_text(json.dumps(data, indent=1))
         tmp.replace(self.path)
 
     def now(self) -> float:
@@ -74,6 +84,8 @@ class Memory:
             pos = o.get("position_m")
             if not name or pos is None:
                 continue
+            if self.reasoning is not None:
+                self.reasoning.observed(name, pos, arm)
             prev = self.objects.get(name, {})
             hist = (prev.get("history") or [])[-4:] + [{"t": t, "position_m": _r3(pos), "by": arm}]
             self.objects[name] = {
@@ -173,7 +185,10 @@ class Memory:
 
     def prompt_brief(self) -> str:
         """Short text for the system prompt."""
-        return self.display(self._prompt_brief())
+        text = self.display(self._prompt_brief())
+        if self.reasoning is not None:
+            text += "\n" + self.reasoning.prompt_brief()
+        return text
 
     def _prompt_brief(self) -> str:
         if not self.past:
@@ -211,7 +226,15 @@ class Memory:
             p = o["position_m"]
             where = f"({p[0]:.2f}, {p[1]:.2f}, {p[2]:.2f})" if p else "?"
             who = f"held by {o['held_by']}" if o["held_by"] else f"at {where}"
+            if self.reasoning is not None:
+                b = self.reasoning.belief(o["name"])
+                out.append(f"{o['name']}: {who}, {b['confidence']:.2f} sure")
+                continue
             out.append(f"{o['name']}: {who}, seen by {o['seen_by'] or '-'} at {o['t']:.0f}s")
+        if self.reasoning is not None:
+            extra = self.reasoning.overlay_lines()
+            out = out[:max(1, max_lines - len(extra))]
+            return [self.display(x) for x in out] + extra
         return [self.display(x) for x in out[:max_lines]]
 
     def _snap(self):

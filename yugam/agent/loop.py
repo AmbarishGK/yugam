@@ -145,6 +145,7 @@ class Agent:
         calls = turn.tool_calls if native else turn.tool_calls[:1]
         self.msgs.append(turn.to_message() if native else {
             "role": "assistant", "content": turn.content or json.dumps({"tool": calls[0].name, "args": calls[0].args})})
+        self.tools.thought = turn.content or ""   # the reasoning memory saves this as the 'why'
         waiting = None
         for call in calls:
             if waiting is not None:   # a wait came first: later calls in the same turn are not run

@@ -202,6 +202,35 @@ yugam handover --no-memory
 
 The offline planners use it so you can see it: the giver calls `past_runs` at the start, and the receiver calls `recall` before it takes the cube. In the demo video, a box on the front camera shows what the arms remember at each moment. Set `YUGAM_MEMORY_FILE` in `.env` to keep the file somewhere else. Only the memory file is shared between runs; the camera still checks the table again, because things may have moved.
 
+## Reasoning memory: the arms learn from their own runs
+
+Turn it on with `--reasoning` (handover, video, demo, bench). The normal memory keeps what happened. The reasoning memory keeps why, checks it against what really happened, and learns from it. It is a self-feedback loop: the agent reads its own data and writes what it learned.
+
+* **Step records.** Every action is saved as one record: the camera frame and arm state just before it, the reason the planner gave (its own words), how sure it was about the object, what it expected, what really happened, the arm state after, and whether it was a surprise. They go to `runs/<run>/reasoning/steps.jsonl`, with the frames next to them.
+* **Beliefs.** For each object: where the arms think it is and how sure they are (0 to 1). The confidence drops with time, when a look does not see the object there, and when two views disagree by more than 3 cm. Below 0.6 the advice is "look again before acting".
+* **Self-review.** After each run the agent reads its records and the result, and writes lessons. Example: "red_part slipped out of the gripper after a normal grasp. Grasp red_part with grip=firm next time." A lesson starts at 0.5. It goes up each time it is followed and works, and down when it does not. With `--llm nebius`, the planner model also reviews the records and adds up to 3 lessons of its own (they start at 0.4).
+* **Use.** The top lessons and the last review go into each arm's prompt. Tools: `lessons_for`, `what_do_i_believe`, `why_did_i`. The video box shows the belief confidence and the lesson in use. Lessons and reviews are saved in the memory file, so they last across runs.
+
+The demo of it, in one command:
+
+```bash
+yugam learn            # run 1: the first grasp slips, the review writes a lesson
+                       # run 2: the arms read the lesson, grasp firmly, no slip
+yugam learn --video    # same, with a video of each run
+yugam memory           # lessons with their confidence, and the last reviews
+```
+
+It uses its own memory file (`runs/learn_memory.json`), so it starts fresh each time (`--keep` to keep the old lessons). The offline planners show the loop: the giver asks `what_do_i_believe`, looks, asks `lessons_for`, then picks with the grip the lesson gives, and says why.
+
+### Export for reasoning models, VLAs and world action models
+
+```bash
+pip install -e ".[dataset]"                 # pyarrow for parquet files
+yugam export-dataset --out runs/dataset
+```
+
+This turns every reasoning run into a dataset in the LeRobot v2.1 layout: one episode per run and arm, one row per action. Columns: `observation.images.front` (mp4), `observation.state` and `action` (joint angles and gripper width before and after), and extra fields `action.tool`, `action.args`, `reasoning.thought`, `reasoning.belief`, `reasoning.expected`, `reasoning.actual`, `reasoning.matched`, `reasoning.surprise`. The self-reviews are in `meta/self_reviews.jsonl`. You can use it to train or probe a reasoning VLA or a world action model, or to compare what an agent said it would do with what really happened. The layout follows LeRobot v2.1, but it is not yet checked with the lerobot loader, and one row is one action (not a fixed time step).
+
 ## What it is built with
 
 * Python 3.10+, NumPy and SciPy for the arm math (forward and inverse kinematics).
@@ -228,6 +257,8 @@ yugam/
   llm/                  Nebius client, offline planners
   policies/             learned or scripted policies (wave, LeRobot template)
   memory.py             shared scene memory, action history, earlier runs
+  reasoning.py          reasoning memory: step records, beliefs, lessons, self-review
+  dataset.py            export reasoning runs as a LeRobot style dataset
   rerun_export.py       optional Rerun recording (--rerun)
   mcp_server.py         Yugam as an MCP server (yugam mcp)
   names.py              scene names the agents see (red_part, fixture) and the sim names
@@ -350,6 +381,7 @@ Tested here, in simulation:
 * Rerun: `--rerun` writes a valid `run.rrd` (checked with `rerun rrd stats`); the tests skip this when rerun-sdk is not installed.
 * Point sub-goals: "the cube closest to the blue tray" is found by a marked pixel plus depth (within 1 cm), then picked and verified.
 * The MCP server: the tests speak JSON-RPC to it, and it was also checked with the official MCP Python client (version 2.3.0): list tools, pick, place, verify, camera picture, and the safety guard blocking a move below the table.
+* Reasoning memory: with `--chaos 1.0`, run 1 slips and writes a lesson, run 2 reads it, grasps firmly, has no surprise, and the lesson confidence goes up. Beliefs drop with time, missed looks and camera conflicts. The export writes parquet files and mp4 videos with the reasoning columns. The model self-review was tested with a fake model.
 * The Cosmos backend against a fake OpenAI compatible server: it sends the camera picture, reads `<think>` and `<answer>`, and a full cell handover uses it for the second look.
 
 Not tested:
@@ -358,6 +390,8 @@ Not tested:
 * A real Cosmos 3 Reasoner server (no NVIDIA key or Nebius GPU was used while building).
 * The real Nemotron vision model for the second look, recovery, pointing and checking. Offline, a stand in that reads the sim answers instead, so it is always right. The real model may be slower and sometimes wrong. If it says no, the giver keeps holding the cube, which is safe.
 * SO-101, ROS 2 and the LeRobot policy template on real robots.
+* Loading the exported dataset with the lerobot library.
+* On a real gripper, grip=firm needs a real setting (more force or a slower lift). In the sim it stops the injected slip.
 
 Known limits:
 
