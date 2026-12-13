@@ -47,14 +47,7 @@ class VLMPerception:
             x, y = x / 1000 * w, y / 1000 * h
         if not (0 <= x < w and 0 <= y < h):
             return {"found": False, "error": f"point ({x:.0f}, {y:.0f}) is outside the image"}
-        p = frame.deproject(x, y)
-        out = {"found": True, "pixel": [round(x, 1), round(y, 1)], "label": obj.get("label", description),
-               "confidence": obj.get("confidence"), "camera": frame.name}
-        if p is not None:
-            out["surface_pos"] = [round(float(v), 4) for v in p]
-            # assume the object rests on the table (z = 0): center is half the height
-            out["center_pos"] = [round(float(p[0]), 4), round(float(p[1]), 4), round(float(max(p[2], 0.0)) / 2, 4)]
-        return out
+        return point_to_3d(frame, x, y, obj.get("label", description), obj.get("confidence"))
 
     def describe(self, frame: CameraFrame, question: str = "") -> str:
         prompt = ("You are the eyes of a robot arm working on a table. "
@@ -80,6 +73,47 @@ class VLMPerception:
     @property
     def label(self) -> str:
         return f"nebius:{self.model}"
+
+
+def point_to_3d(frame: CameraFrame, x: float, y: float, label: str, confidence=None) -> dict:
+    """A 2D point that a vision model marked on the image -> 3D point, using the depth image.
+    This is the "point sub-goal" idea: the model only marks a pixel, depth gives the 3D target."""
+    p = frame.deproject(x, y)
+    out = {"found": True, "pixel": [round(x, 1), round(y, 1)], "label": label,
+           "confidence": confidence, "camera": frame.name}
+    if p is not None:
+        out["surface_pos"] = [round(float(v), 4) for v in p]
+        # assume the object rests on the table (z = 0): center is half the height
+        out["center_pos"] = [round(float(p[0]), 4), round(float(p[1]), 4), round(float(max(p[2], 0.0)) / 2, 4)]
+    return out
+
+
+_NEAR = ("closest", "nearest", "next to", "near")
+_FAR = ("farthest", "furthest")
+
+
+def pick_by_description(description: str, objects: dict) -> Optional[str]:
+    """Offline stand in for "which object does this text mean?", from sim truth.
+    Understands colors, "cube" or "tray", and "closest to / farthest from <other object>"."""
+    d = description.lower().replace("_", " ")
+    ref = None
+    for word in _NEAR + _FAR:
+        if word in d:
+            head, _, tail = d.partition(word)
+            ref = next((n for n in objects if n.split("_")[0] in tail), None)
+            d = head
+            break
+    cands = [n for n in objects if ("tray" in d) == ("tray" in n) and n != ref]
+    colored = [n for n in cands if n.split("_")[0] in d]
+    cands = colored or cands
+    if not cands:
+        return None
+    if ref is not None:
+        r = np.asarray(objects[ref][:2])
+        dist = {n: float(np.linalg.norm(np.asarray(objects[n][:2]) - r)) for n in cands}
+        far = any(w in description.lower() for w in _FAR)
+        return (max if far else min)(dist, key=dist.get)
+    return cands[0] if len(cands) == 1 else None
 
 
 def parse_reasoner_answer(text: str) -> dict:
@@ -181,4 +215,18 @@ class MockVLM:
             f"{n} at ({p[0]:.2f}, {p[1]:.2f}, {p[2]:.2f})" for n, p in objs.items() if "tray" not in n)
 
     def point(self, frame: CameraFrame, description: str) -> dict:
-        return {"found": False, "error": "offline stand in does not point; use the color detector"}
+        """Marks the pixel of the object the text means (found from sim truth), then uses the same
+        depth step as the real model, so the pixel -> 3D path is tested offline."""
+        if not self.truth_fn:
+            return {"found": False, "error": "offline stand in has no scene data"}
+        objs = self.truth_fn()
+        name = pick_by_description(description, objs)
+        if name is None:
+            return {"found": False, "error": f"offline stand in cannot tell which object '{description}' means"}
+        u, v = frame.project(objs[name])
+        h, w = frame.rgb.shape[:2]
+        if not (0 <= u < w and 0 <= v < h):
+            return {"found": False, "error": f"{name} is not in this camera view"}
+        out = point_to_3d(frame, float(u), float(v), name, 0.9)
+        out["by"] = self.label
+        return out

@@ -282,6 +282,14 @@ ROS 2: source your ROS 2 setup, then `build("my_arm.urdf", backend="ros2", hw_kw
 * **Track 2, industrial policies:** `yugam bench` gives success rates over seeds, arm types and drop rates. Plug a trained policy into `policies/` and compare it with the model planner on the same tasks.
 * **Track 3, humanoid benchmark:** not covered. The arm model, safety guard and agent loop could drive one humanoid arm, but there is no Unity link.
 
+## Point sub-goals: pick by description
+
+`locate` and `pick` also take a description like "the cube closest to the blue tray". The color detector cannot answer that, so the vision model marks one pixel on the camera picture, and the depth image turns that pixel into a 3D point for the arm (the idea from the X-Harness study). Offline, the stand in marks the pixel from the sim, so the pixel to 3D path is tested without a key. Plain names like "red cube" still use the color detector.
+
+```bash
+yugam demo "pick the cube closest to the blue tray and put it on the purple tray" --vision mock
+```
+
 ## Use it from Claude or any MCP client
 
 `yugam mcp` runs Yugam as an MCP server (stdio). An MCP client, for example Claude Desktop or Claude Code, then gets the arm tools (`look`, `pick`, `place`, `verify`, `diagnose`, `move_to`, memory tools and more) plus `camera_image`, which returns a camera picture. Every call goes through the same safety guard, so the client cannot move the arm outside the limits. It needs no extra package.
@@ -326,6 +334,7 @@ Tested here, in simulation:
 * Memory: a run remembers where the cube ended (on the tray), and the next run loads it and puts it in the prompt. A broken memory file is ignored, not fatal.
 * The demo video and `yugam preflight`, including a wrong model name and a broken `MUJOCO_GL`, against a fake Nebius endpoint.
 * The Nebius client code with a fake endpoint, both with tool calling and with the JSON fallback.
+* Point sub-goals: "the cube closest to the blue tray" is found by a marked pixel plus depth (within 1 cm), then picked and verified.
 * The MCP server: the tests speak JSON-RPC to it, and it was also checked with the official MCP Python client (version 2.3.0): list tools, pick, place, verify, camera picture, and the safety guard blocking a move below the table.
 * The Cosmos backend against a fake OpenAI compatible server: it sends the camera picture, reads `<think>` and `<answer>`, and a full cell handover uses it for the second look.
 

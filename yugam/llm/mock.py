@@ -38,6 +38,13 @@ def parse_task(task: str) -> list[tuple]:
         c1, c2 = m.group(1), m.group(3)
         if c1 in COLORS and c2 in COLORS:
             jobs.append(("pickplace", f"{c1}_cube", f"{c2}_{'cube' if m.group(4) != 'tray' else 'tray'}"))
+    if not jobs:
+        # "the cube closest to the blue tray": a description, found by a point sub-goal (vision + depth)
+        d = re.search(r"(the (?:\w+ )?(?:cube|block|object) (?:closest|nearest|farthest|furthest) "
+                      r"(?:to|from) (?:the )?\w+ (?:tray|cube))", t)
+        tgt = re.search(r"(?:on|in|into|onto) (?:the )?(\w+) tray\W*$", t)
+        if d and tgt and tgt.group(1) in COLORS:
+            jobs.append(("pickplace", d.group(1), f"{tgt.group(1)}_tray"))
     return jobs
 
 
@@ -112,6 +119,8 @@ class MockPlanner(LLMClient):
         job = self.jobs[self.job_i] if self.job_i < len(self.jobs) else None
         if self.phase == "after_pick":
             if res.get("ok"):
+                if res.get("holding") and res["holding"] != job[1]:   # a description: from now on use the name
+                    job = self.jobs[self.job_i] = (job[0], res["holding"], *job[2:])
                 self.phase = "after_place"
                 return self._call("place", f"Placing on {job[2]}.", target=job[2])
             return self._retry_or_skip(f"pick of {job[1]} failed: {res.get('message')}")

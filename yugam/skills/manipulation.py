@@ -21,6 +21,10 @@ LIFT_H = 0.15       # carry height
 TABLE_Z = 0.0
 
 
+
+RELATION_WORDS = ("closest", "nearest", "next to", "near ", "farthest", "furthest", "left of", "right of",
+                  "between", "biggest", "smallest")
+
 class Skills:
     def __init__(self, robot: Robot, log: Optional[RunLog] = None, vlm=None, default_camera: str = "overhead"):
         self.robot = robot
@@ -79,7 +83,13 @@ class Skills:
         key = description.strip().lower().replace(" ", "_")
         seen = self.look(camera)
 
+        # "the cube closest to the blue tray" names another object, but means a cube: let the
+        # vision model mark it (point sub-goal) instead of matching the name inside the text
+        relational = any(w in description.lower() for w in RELATION_WORDS)
+
         def match(d):
+            if relational:
+                return False
             return key == d.name or key in d.name or d.name in key or (key.split("_")[0] == d.color and d.kind in key)
         for d in self.objects.values():
             if match(d):
