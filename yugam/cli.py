@@ -114,6 +114,60 @@ def cmd_handover(a) -> int:
     return 0 if res.success else 1
 
 
+def cmd_sort(a) -> int:
+    """Track 2 known scene practice: sort parts into bins, then park. One arm, or two side by side."""
+    from .harness import build, build_team, make_llm
+    two = "," in a.arms
+    if two:
+        h = build_team(a.arms.split(","), seed=a.seed, gap=a.gap, chaos_drop=a.chaos, record=not a.no_video,
+                       task_name="sort", vision=_vision(a), polished=a.polished,
+                       memory="off" if a.no_memory else "auto", scene="sort", reasoning=a.reasoning,
+                       limits=a.limits)
+    else:
+        h = build(a.arms, seed=a.seed, chaos_drop=a.chaos, vision=_vision(a), record=not a.no_video,
+                  task_name="sort", memory="off" if a.no_memory else "auto", reasoning=a.reasoning,
+                  scene="sort", limits=a.limits)
+    task = a.task or h.default_task
+    print(f"Task: {task}   limits: {a.limits}")
+    try:
+        if two:
+            res = h.run(task, llm=a.llm, model=a.model, max_steps=a.max_steps)
+            ok = res.success
+        else:
+            res = h.run(task, make_llm(a.llm, h.settings, a.model), a.max_steps)
+            ok = res.verified_success
+    finally:
+        video = h.close(save_video=not a.no_video)
+    robots = h.robots if two else {h.robot.spec.name: h.robot}
+    caps = []
+    for n, rb in robots.items():
+        caps.append(f"{n}: parked at {rb.state()['tool_pos_m']}" +
+                    (f", fastest joint move this run {rb.max_step_deg_seen:.1f} deg per 100 ms (cap "
+                     f"{rb.guard.cfg.max_step_deg:.0f})" if rb.guard.cfg.max_step_deg else ""))
+    print("\n".join(caps))
+    print(f"\nResult: {'SUCCESS' if ok else 'FAILED' if ok is False else 'NOT CHECKED'}   log: {h.log.dir}"
+          + (f"   video: {video}" if video else ""))
+    if h.last_review:
+        _print_review(h.last_review)
+    return 0 if ok else 1
+
+
+def cmd_blupe_check(a) -> int:
+    """Dry run of the BluPe backend: moves, gripper and park through the real safety path, no network."""
+    from .robot.blupe import dry_run_check
+    rep = dry_run_check(a.arm, a.log)
+    for m in rep["moves"]:
+        print(f"move to {m['target']}: {'ok' if m['ok'] else 'REFUSED'} ({m['message']})")
+    print(f"park: {'ok' if rep['park_ok'] else 'FAILED'}")
+    print(f"commands sent: {rep['commands_sent']}   fastest joint: {rep['worst_deg_per_100ms']} deg per 100 ms "
+          f"(cap {rep['cap_deg']:.0f})   cap breaches: {rep['cap_breaches']}")
+    if rep["log"]:
+        print(f"command log: {rep['log']}")
+    print("This is a dry run. The live BluPe transport needs their API docs (see yugam/robot/blupe.py).")
+    ok = rep["park_ok"] and rep["cap_breaches"] == 0 and all(m["ok"] for m in rep["moves"])
+    return 0 if ok else 1
+
+
 def cmd_memory(a) -> int:
     from pathlib import Path
 
@@ -324,6 +378,23 @@ def main(argv=None) -> int:
     h.add_argument("--rerun", action="store_true",
                    help="also save run.rrd for the Rerun viewer (pip install -e \".[viewer]\")")
     h.set_defaults(fn=cmd_handover)
+
+    so = sub.add_parser("sort", help="Track 2 known scene: sort parts into bins and park, with the BluPe "
+                                     "speed cap (20 deg per 100 ms)")
+    common(so)
+    so.add_argument("--arms", default="arm6,arm6",
+                    help="one preset (for example so101) for one arm, or two (arm6,arm6) for two arms side by side")
+    so.add_argument("--gap", type=float, default=0.6, help="distance between the two arm bases (m)")
+    so.add_argument("--task", default=None, help="default: the scene's own sort task")
+    so.add_argument("--limits", default="blupe", choices=["blupe", "default"],
+                    help="blupe: max 20 deg per joint in any 100 ms, workspace from BLUPE_WORKSPACE (default)")
+    so.add_argument("--polished", action="store_true", help="two camera demo video (two arms only)")
+    so.set_defaults(fn=cmd_sort, max_steps=60)
+
+    bc = sub.add_parser("blupe-check", help="dry run of the BluPe station backend: speed cap, workspace, park")
+    bc.add_argument("--arm", default="so101", help="so101, arm6 (YAM-like) or a .urdf path")
+    bc.add_argument("--log", default=None, help="write every command to this JSON lines file")
+    bc.set_defaults(fn=cmd_blupe_check)
 
     v = sub.add_parser("video", help="one command: polished side by side demo video")
     common(v)

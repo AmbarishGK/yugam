@@ -18,6 +18,24 @@ from .skills.manipulation import Skills
 from .memory import Memory, add_memory_tools
 
 
+def make_safety(limits: str = "default", **kw) -> SafetyConfig:
+    """default: the guard as before. blupe: the RoboHouse / BluPe caps (20 deg per 100 ms) and the
+    workspace box from BLUPE_WORKSPACE="x0,y0,z0,x1,y1,z1" (meters, arm base frame) if it is set."""
+    import os
+    if limits == "default":
+        return SafetyConfig(**kw)
+    if limits != "blupe":
+        raise ValueError("limits must be default or blupe")
+    ws = None
+    raw = os.getenv("BLUPE_WORKSPACE", "").strip()
+    if raw:
+        v = [float(x) for x in raw.split(",")]
+        if len(v) != 6:
+            raise ValueError("BLUPE_WORKSPACE needs 6 numbers: x0,y0,z0,x1,y1,z1")
+        ws = Box("workspace", tuple(v[:3]), tuple(v[3:]))
+    return SafetyConfig.blupe(workspace=ws, **kw)
+
+
 def _memory_path(memory, settings: Settings, log: bool) -> Optional[str]:
     """memory="auto": keep it in runs/memory.json (or YUGAM_MEMORY_FILE) when logs are on."""
     import os
@@ -41,6 +59,7 @@ class Harness:
     memory: Optional[Memory] = None
     scene: str = ""
     last_review: Optional[dict] = None
+    default_task: str = ""
 
     def agent(self, llm: LLMClient, max_steps: int = 40) -> Agent:
         extra = self.memory.prompt_brief() if self.memory else ""
@@ -80,16 +99,29 @@ def build(arm: str = "arm6", backend: str = "sim", *, seed: int = 0, chaos_drop:
           vision: Optional[str] = None,
           settings: Optional[Settings] = None, task_name: str = "", log: bool = True, quiet: bool = False,
           record: bool = True, require_approval: bool = False, hw_kwargs: Optional[dict] = None,
-          memory="auto", reasoning: bool = False) -> Harness:
+          memory="auto", reasoning: bool = False, scene: str = "cubes", limits: str = "default") -> Harness:
     """memory: "auto" (saved to runs/memory.json when logs are on), "off", or a file path.
-    reasoning: step records, beliefs, lessons and self-review (see yugam/reasoning.py)."""
+    reasoning: step records, beliefs, lessons and self-review (see yugam/reasoning.py).
+    scene: "cubes" (default table) or "sort" (known scene practice: parts into bins, then park).
+    limits: "default" or "blupe" (max 20 deg per 100 ms on every joint, see safety/limits.py)."""
     settings = settings or Settings.from_env()
     spec = load_arm(arm)
-    safety = SafetyConfig(keep_out=list(keep_out or []), require_approval=require_approval)
+    safety = make_safety(limits, keep_out=list(keep_out or []), require_approval=require_approval)
+    sc = None
     if backend == "sim":
-        from .robot.sim_mujoco import MujocoArm, SceneConfig
-        be = MujocoArm(spec, SceneConfig(seed=seed, keep_out=safety.keep_out), assist_grasp=assist_grasp,
+        from .robot.sim_mujoco import MujocoArm, SceneConfig, sort_scene
+        if scene == "sort":
+            sc = sort_scene(seed, arm)
+            sc.keep_out = safety.keep_out
+        elif scene == "cubes":
+            sc = SceneConfig(seed=seed, keep_out=safety.keep_out)
+        else:
+            raise ValueError("scene must be cubes or sort for one arm")
+        be = MujocoArm(spec, sc, assist_grasp=assist_grasp,
                        chaos_drop=chaos_drop, record_camera="front" if record else None)
+    elif backend == "blupe":
+        from .robot.blupe import BluPeArm
+        be = BluPeArm(spec, **(hw_kwargs or {}))
     elif backend == "so101":
         from .robot.hardware import LeRobotSO101
         be = LeRobotSO101(spec, **(hw_kwargs or {}))
@@ -97,7 +129,7 @@ def build(arm: str = "arm6", backend: str = "sim", *, seed: int = 0, chaos_drop:
         from .robot.hardware import ROS2Arm
         be = ROS2Arm(spec, **(hw_kwargs or {}))
     else:
-        raise ValueError(f"unknown backend {backend} (sim, so101, ros2)")
+        raise ValueError(f"unknown backend {backend} (sim, so101, ros2, blupe)")
     robot = Robot(be, safety)
     runlog = RunLog(settings.runs_dir, task_name, enabled=log, quiet=quiet)
     vision = vision or ("nebius" if use_vlm else "off")
@@ -124,7 +156,12 @@ def build(arm: str = "arm6", backend: str = "sim", *, seed: int = 0, chaos_drop:
         rm.state_fn = lambda arm: {k: robot.state()[k]  # noqa: E731
                                    for k in ("joints_deg", "tool_pos_m", "gripper_width_m", "holding")}
         add_reasoning_tools(tools, spec.name, rm)
-    return Harness(robot, skills, tools, runlog, policies, settings, mem, f"{arm} seed {seed}")
+    if sc is not None and sc.names:
+        from .names import NameMap, apply_names
+        apply_names(tools, NameMap(sc.names))
+        mem.display = NameMap(sc.names).to_agent
+    return Harness(robot, skills, tools, runlog, policies, settings, mem, f"{scene} {arm} seed {seed}",
+                   default_task=sc.task if sc is not None else "")
 
 
 # ---------------------------------------------------------------------- teams
@@ -149,6 +186,8 @@ class TeamHarness:
     scene_note: str = ""
     rerun_path: Optional[str] = None
     last_review: Optional[dict] = None
+    arm_tasks: dict = field(default_factory=dict)   # per arm task (sort scene), else every arm gets the task
+    default_task: str = ""
 
     def team(self, llms: dict, max_steps: int = 30, max_rounds: int = 80):
         from .team.runner import Team, team_prompt
@@ -163,7 +202,7 @@ class TeamHarness:
     def run(self, task: str, llm: str = "mock", model: Optional[str] = None, max_steps: int = 30):
         llms = make_team_llms(llm, list(self.robots), self.roles, self.settings, model)
         self.planner_label = "offline rule planners" if llm == "mock" else (model or self.settings.planner_model)
-        res = self.team(llms, max_steps).run(task)
+        res = self.team(llms, max_steps).run(task, self.arm_tasks or None)
         self.last_result = res
         if self.memory and self.memory.reasoning is not None:
             review_llm = None if llm == "mock" else make_llm(llm, self.settings, model)
@@ -226,7 +265,12 @@ def make_team_llms(kind: str, members: list[str], roles: dict, settings: Setting
         out = {}
         for n in members:
             partner = next(m for m in members if m != n)
-            out[n] = MockGiver(n, partner) if roles.get(n) == "giver" else MockReceiver(n, partner)
+            role = roles.get(n)
+            if role == "sorter":
+                from .llm.mock import MockPlanner
+                out[n] = MockPlanner()
+            else:
+                out[n] = MockGiver(n, partner) if role == "giver" else MockReceiver(n, partner)
         return out
     return {n: make_llm(kind, settings, model) for n in members}
 
@@ -235,31 +279,45 @@ def build_team(arms=("arm6", "arm6"), names=("A", "B"), *, gap: float = 0.75, se
                settings: Optional[Settings] = None, task_name: str = "handover", log: bool = True,
                quiet: bool = False, record: bool = True, chaos_drop: float = 0.0,
                roles: Optional[dict] = None, vision: str = "mock", polished: bool = False,
-               memory="auto", scene: str = "cubes", reasoning: bool = False) -> TeamHarness:
+               memory="auto", scene: str = "cubes", reasoning: bool = False,
+               limits: str = "default") -> TeamHarness:
     """Two arms facing each other across a table, gap meters apart (base to base).
 
     vision: "mock" (offline stand in), "nebius" (real vision model) or "off".
     polished: record front and overhead cameras for the side by side demo video.
     memory: "auto" (shared memory saved to runs/memory.json when logs are on), "off", or a file path.
-    scene: "cubes" (plain table) or "cell" (industrial cell: conveyor, part, fixture; same physics).
+    scene: "cubes" (plain table), "cell" (industrial cell: conveyor, part, fixture; same physics) or
+           "sort" (Track 2 known scene: two arms side by side, like a dual YAM station, each sorts its
+           parts into bins and parks; gap is then the distance between the two bases).
+    limits: "default" or "blupe" (max 20 deg per 100 ms per joint, like the live BluPe stations).
     reasoning: turn on the reasoning memory (step records, beliefs, lessons, self-review). Needs memory."""
     import numpy as np
 
     from .names import NameMap, apply_names
-    from .robot.sim_mujoco import MujocoWorld, cell_scene, handover_scene
+    from .robot.sim_mujoco import MujocoWorld, bimanual_sort_scene, cell_scene, handover_scene
     from .team.bus import MessageBus, TeamBoard
     from .team.tools import add_team_tools
 
     if len(arms) != 2 or len(names) != 2:
         raise ValueError("the handover scene has exactly two arms")
     settings = settings or Settings.from_env()
-    specs = [load_arm(arms[0]).placed((0, 0, 0), 0.0, names[0]),
-             load_arm(arms[1]).placed((gap, 0, 0), np.pi, names[1])]
+    if scene == "sort":
+        gap = 0.6 if gap == 0.75 else gap
+        specs = [load_arm(arms[0]).placed((0, -gap / 2, 0), 0.0, names[0]),
+                 load_arm(arms[1]).placed((0, gap / 2, 0), 0.0, names[1])]
+    else:
+        specs = [load_arm(arms[0]).placed((0, 0, 0), 0.0, names[0]),
+                 load_arm(arms[1]).placed((gap, 0, 0), np.pi, names[1])]
     prefixes = [f"{n.lower()}_" for n in names]
     rec = (["front", "overhead"] if polished else "front") if record else None
-    if scene not in ("cubes", "cell"):
-        raise ValueError("scene must be cubes or cell")
-    sc = cell_scene(seed=seed, gap=gap) if scene == "cell" else handover_scene(seed=seed, gap=gap)
+    if scene not in ("cubes", "cell", "sort"):
+        raise ValueError("scene must be cubes, cell or sort")
+    if scene == "sort":
+        sc = bimanual_sort_scene(seed=seed, gap=gap)
+        if tuple(names) != ("A", "B"):
+            sc.arm_tasks = dict(zip(names, sc.arm_tasks.values()))
+    else:
+        sc = cell_scene(seed=seed, gap=gap) if scene == "cell" else handover_scene(seed=seed, gap=gap)
     world = MujocoWorld(list(zip(prefixes, specs)), sc,
                         chaos_drop=chaos_drop, record_camera=rec,
                         record_size=(640, 480) if polished else (480, 360))
@@ -267,7 +325,7 @@ def build_team(arms=("arm6", "arm6"), names=("A", "B"), *, gap: float = 0.75, se
     if record:
         runlog.frame_clock = lambda: len(world.frames)
     vlm = make_vision(vision, settings, world.ground_truth_objects)
-    robots = {n: Robot(world.arm(p), SafetyConfig()) for n, p in zip(names, prefixes)}
+    robots = {n: Robot(world.arm(p), make_safety(limits)) for n, p in zip(names, prefixes)}
     for n, rb in robots.items():   # each guard knows where the other arms are
         rb.guard.cfg.other_arms = [o.link_points for m, o in robots.items() if m != n]
     bus = MessageBus(list(names), runlog)
@@ -304,11 +362,12 @@ def build_team(arms=("arm6", "arm6"), names=("A", "B"), *, gap: float = 0.75, se
             apply_names(tools[n], NameMap(sc.names))
     if sc.names:
         mem.display = NameMap(sc.names).to_agent
-    roles = roles or {names[0]: "giver", names[1]: "receiver"}
+    roles = roles or ({n: "sorter" for n in names} if scene == "sort" else {names[0]: "giver", names[1]: "receiver"})
     return TeamHarness(world, robots, skills, tools, bus, board, runlog, settings, roles, hp,
                        vision_label=getattr(vlm, "label", "off") if vlm else "off", memory=mem,
                        scene=f"{scene} {arms[0]},{arms[1]} seed {seed}", title=sc.title,
-                       scene_note=CELL_NOTE if scene == "cell" else "")
+                       scene_note=CELL_NOTE if scene == "cell" else "",
+                       arm_tasks=dict(sc.arm_tasks or {}), default_task=sc.task or "")
 
 
 def make_vision(kind: str, settings: Settings, truth_fn=None):

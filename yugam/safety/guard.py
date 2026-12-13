@@ -48,6 +48,19 @@ class SafetyConfig:
     # other arms: each callable returns that arm's link points (world), joint origins + tool point
     other_arms: list[Callable[[], np.ndarray]] = field(default_factory=list)
     min_arm_clearance: float = 0.07   # meters between link center lines (capsule radius is ~2.5 cm)
+    # hard joint speed cap checked on the dense path sent to the motors (limits.py), None = off
+    max_step_deg: Optional[float] = None
+    step_window_s: float = 0.1
+
+    @classmethod
+    def blupe(cls, workspace: Optional[Box] = None, **kw) -> "SafetyConfig":
+        """The RoboHouse / BluPe evaluation limits: max 20 deg per 100 ms on every joint, plus the
+        workspace box. Set the real box from the station docs (BLUPE_WORKSPACE in .env)."""
+        from .limits import BLUPE_MAX_STEP_DEG, BLUPE_STEP_WINDOW_S
+        cfg = cls(max_step_deg=BLUPE_MAX_STEP_DEG, step_window_s=BLUPE_STEP_WINDOW_S, **kw)
+        if workspace is not None:
+            cfg.workspace = workspace
+        return cfg
 
 
 @dataclass
@@ -71,6 +84,8 @@ class SafetyGuard:
     def min_duration(self, q_from, q_to) -> float:
         dq = np.abs(np.asarray(q_to) - np.asarray(q_from))
         vmax = self.kin.spec.max_vel * self.cfg.speed_scale
+        if self.cfg.max_step_deg:   # smooth moves peak at 1.5x the mean speed, so plan under cap / 1.5
+            vmax = np.minimum(vmax, np.radians(self.cfg.max_step_deg) / self.cfg.step_window_s / 1.6)
         return float(np.max(dq / vmax)) if len(dq) else 0.0
 
     def check_config(self, q) -> list[str]:

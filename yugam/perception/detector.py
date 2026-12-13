@@ -116,10 +116,16 @@ def detect_objects(frame: CameraFrame, colors=None, min_area: int = 60, table_z:
                     center = top.copy()
                     center[2] = table_z + height / 2
             kind = "tray" if height is not None and height < flat_below else "cube"
+            if kind == "tray" and top is not None:
+                # a flat bin can be partly hidden by a part lying on it, so use the
+                # middle of its outer edges, not the mean of the pixels we still see
+                lo, hi = np.percentile(tp, 3, 0), np.percentile(tp, 97, 0)
+                center[:2] = top[:2] = (lo + hi) / 2
             out.append(Detection(f"{color}_{kind}", color, kind, (u, v),
                                  (int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())), int(comp.sum()),
                                  None if top is None else top.tolist(),
                                  None if center is None else center.tolist(), height, frame.name, size))
+    out = _merge_trays(out)
     # make names unique if a color appears twice
     seen: dict[str, int] = {}
     for d in out:
@@ -127,6 +133,36 @@ def detect_objects(frame: CameraFrame, colors=None, min_area: int = 60, table_z:
         if seen[d.name] > 1:
             d.name = f"{d.name}_{seen[d.name]}"
     return out
+
+
+def _merge_trays(dets: list[Detection], near: float = 0.04) -> list[Detection]:
+    """Join pieces of one flat bin that an object on top split into two blobs."""
+    keep: list[Detection] = []
+    for d in dets:
+        mate = None
+        if d.kind == "tray" and d.top_pos is not None and d.size_m is not None:
+            for k in keep:
+                if k.kind != "tray" or k.color != d.color or k.top_pos is None or k.size_m is None:
+                    continue
+                gap = [abs(a - b) - (sa + sb) / 2 for a, b, sa, sb in
+                       zip(d.top_pos[:2], k.top_pos[:2], d.size_m, k.size_m)]
+                if max(gap) < near:
+                    mate = k
+                    break
+        if mate is None:
+            keep.append(d)
+            continue
+        lo = [min(a - sa / 2, b - sb / 2) for a, b, sa, sb in zip(d.top_pos[:2], mate.top_pos[:2], d.size_m, mate.size_m)]
+        hi = [max(a + sa / 2, b + sb / 2) for a, b, sa, sb in zip(d.top_pos[:2], mate.top_pos[:2], d.size_m, mate.size_m)]
+        mid = [(a + b) / 2 for a, b in zip(lo, hi)]
+        mate.top_pos = [mid[0], mid[1], mate.top_pos[2]]
+        if mate.center_pos is not None:
+            mate.center_pos = [mid[0], mid[1], mate.center_pos[2]]
+        mate.size_m = [b - a for a, b in zip(lo, hi)]
+        mate.area_px += d.area_px
+        b1, b2 = mate.bbox, d.bbox
+        mate.bbox = (min(b1[0], b2[0]), min(b1[1], b2[1]), max(b1[2], b2[2]), max(b1[3], b2[3]))
+    return keep
 
 
 def _deproject_many(frame: CameraFrame, us, vs, ds) -> np.ndarray:

@@ -39,6 +39,9 @@ ROLE_HELP = {
                 "(receive finds it with your own cameras; do not trust positions in messages), "
                 "send that you hold it, wait for 'released', then do the rest of the task (for example place "
                 "it and verify), and finish.",
+    "sorter": "Sorting protocol: sort only the parts named in your own task, into the bins it names, "
+              "verify each one with the camera, then go_home to park and finish. Leave the other arm's parts alone "
+              "and keep out of its side of the table.",
     "": "Agree with the other arms on who does what, then do your part.",
 }
 

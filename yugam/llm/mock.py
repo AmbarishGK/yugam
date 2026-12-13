@@ -34,10 +34,15 @@ def parse_task(task: str) -> list[tuple]:
     m = re.search(r"(?:all|every) (?:the )?cubes? (?:on|in|into|onto|to) (?:the )?(\w+) (tray|cube)", t)
     if m:
         return [("all", f"{m.group(1)}_{m.group(2)}")]
-    for m in re.finditer(r"(\w+) (cube|block)\s+(?:on|in|into|onto|to|on top of)\s+(?:the )?(\w+) (tray|cube|block)", t):
+    for m in re.finditer(r"(\w+) (cube|block|part)\s+(?:on|in|into|onto|to|on top of)\s+(?:the )?(\w+) "
+                         r"(tray|cube|block|bin|part)", t):
         c1, c2 = m.group(1), m.group(3)
         if c1 in COLORS and c2 in COLORS:
-            jobs.append(("pickplace", f"{c1}_cube", f"{c2}_{'cube' if m.group(4) != 'tray' else 'tray'}"))
+            obj = f"{c1}_{'part' if m.group(2) == 'part' else 'cube'}"
+            kind = {"tray": "tray", "bin": "bin", "part": "part"}.get(m.group(4), "cube")
+            jobs.append(("pickplace", obj, f"{c2}_{kind}"))
+    if jobs and re.search(r"\bpark\b", t):
+        jobs.append(("park",))
     if not jobs:
         # "the cube closest to the blue tray": a description, found by a point sub-goal (vision + depth)
         d = re.search(r"(the (?:\w+ )?(?:cube|block|object) (?:closest|nearest|farthest|furthest) "
@@ -102,6 +107,9 @@ class MockPlanner(LLMClient):
                 self.phase = "after_move"
                 x, y, z = job[1]
                 return self._call("move_to", f"Moving the tool to {job[1]}.", x=x, y=y, z=z)
+            if job[0] == "park":
+                self.phase = "after_move"
+                return self._call("go_home", "All parts are sorted. Parking the arm in its safe pose.")
             if job[0] == "policy":
                 self.phase = "after_policy"
                 return self._call("run_policy", "Running the wave policy.", name=job[1], seconds=4)
@@ -135,6 +143,9 @@ class MockPlanner(LLMClient):
                 self.phase = "next_job"
                 return self.chat(messages, tools)
             return self._retry_or_skip(f"verify said no: {res.get('message')}")
+        if self.phase == "after_diagnose" and "my gripper" in str(res.get("message", "")) and job is not None:
+            self.phase = "after_place"   # the part is still in the hand: go and place it
+            return self._call("place", f"Diagnosis: {res.get('message')}. Placing it on {job[2]}.", target=job[2])
         if self.phase == "after_diagnose":
             self.phase = "relook"
             return self._call("look", f"Diagnosis: {res.get('where')}. {res.get('advice', '')}".strip())

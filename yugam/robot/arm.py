@@ -11,6 +11,7 @@ from typing import Optional
 import numpy as np
 
 from ..safety.guard import SafetyConfig, SafetyGuard
+from ..safety.limits import LimitError, RateLimiter
 from .base import ArmBackend
 from .kinematics import Kinematics
 
@@ -47,6 +48,8 @@ class Robot:
         self.kin = Kinematics(self.spec)
         self.guard = SafetyGuard(self.kin, safety)
         self.dt = control_dt
+        self.last_limit = None      # LimitReport of the last command (when a speed cap is set)
+        self.max_step_deg_seen = 0.0   # largest joint change in any 100 ms window this run
 
     # -------------------------------------------------------------- state
     @property
@@ -96,7 +99,10 @@ class Robot:
                 return MoveResult(False, "blocked by safety guard", v.reasons, self.kin.tcp(q0).tolist())
             durs.append(v.duration)
         dur = sum(durs) / max(min(speed, 1.0), 0.05)
-        self.backend.follow_joint_path(_smooth_path(q0, q1, dur, self.dt), self.dt)
+        try:
+            self._send(_smooth_path(q0, q1, dur, self.dt), q0)
+        except LimitError as e:
+            return MoveResult(False, "blocked by safety limits", [str(e)], self.kin.tcp(q0).tolist())
         return MoveResult(True, "moved", tool_pos=self.kin.tcp(self.joints()).tolist())
 
     def move_to(self, pos, approach=DOWN, speed: float = 1.0, finger_axis=None) -> MoveResult:
@@ -152,11 +158,34 @@ class Robot:
             dur = max(self.guard.min_duration(a, b), 0.03) / max(min(speed, 1.0), 0.05)
             seg = np.linspace(a, b, max(int(np.ceil(dur / self.dt)), 1) + 1)[1:]
             path.append(seg)
-        self.backend.follow_joint_path(np.vstack(path), self.dt)
+        try:
+            self._send(np.vstack(path), q)
+        except LimitError as e:
+            return MoveResult(False, "blocked by safety limits", [str(e)], p0.tolist())
         return MoveResult(True, "moved", tool_pos=self.kin.tcp(self.joints()).tolist())
 
     def home(self) -> MoveResult:
         return self.move_joints(self.spec.home_q())
+
+    def park(self) -> MoveResult:
+        """Safe parking: open the gripper if empty, then go to the tucked home pose at half speed."""
+        if self.spec.gripper is not None and not self.backend.holding():
+            self.open_gripper()
+        return self.move_joints(self.spec.home_q(), speed=0.5, planned=True)
+
+    # -------------------------------------------------------------- the one way to the motors
+    def _send(self, path: np.ndarray, q_start) -> None:
+        """Every dense path goes through here. With a speed cap set (SafetyConfig.blupe), the rate
+        limiter splits rows so no joint moves more than the cap in any window, and checks the
+        workspace on the path itself. Raises LimitError (and sends nothing) on a workspace breach."""
+        cfg = self.guard.cfg
+        if cfg.max_step_deg:
+            lim = RateLimiter(cfg.max_step_deg, cfg.step_window_s,
+                              tcp_fn=lambda q: self.kin.to_base(self.kin.tcp(q)), workspace=cfg.workspace)
+            path = lim.limit_path(path, self.dt, q_start)
+            self.last_limit = lim.last
+            self.max_step_deg_seen = max(self.max_step_deg_seen, lim.last.max_step_deg)
+        self.backend.follow_joint_path(path, self.dt)
 
     # -------------------------------------------------------------- gripper
     def open_gripper(self, width: Optional[float] = None) -> dict:

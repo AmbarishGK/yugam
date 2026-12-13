@@ -189,6 +189,8 @@ class Agent:
     def result(self) -> AgentResult:
         fin = self.tools.finished
         verified = all(self.verifies.values()) if self.verifies else None
+        if verified and fin is not None and fin.get("success") is False:
+            verified = False   # a step was skipped: it was never checked, so it is not a success
         res = AgentResult(task=self.task, finished=fin is not None,
                           claimed_success=None if fin is None else fin["success"],
                           verified_success=verified, summary=(fin or {}).get("summary", "did not finish"),

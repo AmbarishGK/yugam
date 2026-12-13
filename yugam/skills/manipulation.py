@@ -36,6 +36,10 @@ class Skills:
         self.shared_memory = None           # Memory shared by all arms, set by the harness
         self.extra_points: dict[str, list[float]] = {}  # named points found by the VLM
         self._held_height: Optional[float] = None
+        # small arms (SO-101 class) cannot lift high with the gripper pointing down: carry lower
+        small = sum(float(abs(j.origin_xyz[2])) for j in robot.spec.joints) < 0.5
+        self.approach_h = 0.06 if small else APPROACH_H
+        self.lift_h = 0.07 if small else LIFT_H
 
     # ------------------------------------------------------------ perception
     def _cam(self, camera: Optional[str]) -> str:
@@ -166,7 +170,7 @@ class Skills:
         grasp[2] = max(top_z - min(height * 0.5, 0.02), TABLE_Z + 0.012)
         steps = []
         rb.open_gripper()
-        for label, fn in (("hover", lambda: rb.move_to(grasp + [0, 0, APPROACH_H])),
+        for label, fn in (("hover", lambda: rb.move_to(grasp + [0, 0, self.approach_h])),
                           ("descend", lambda: rb.move_linear(grasp))):
             r = fn()
             steps.append({label: r.to_dict()})
@@ -174,11 +178,19 @@ class Skills:
                 return {"ok": False, "message": f"pick failed at {label}: {r.message}", "reasons": r.reasons,
                         "steps": steps}
         g = rb.close_gripper()
-        lift = rb.move_linear(grasp + [0, 0, LIFT_H])
+        lift = rb.move_linear(grasp + [0, 0, self.lift_h])
+        if not lift.ok and rb.backend.holding():
+            # straight up was refused (reach or safety): a shorter lift is enough to carry the part
+            lift = rb.move_linear(grasp + [0, 0, self.lift_h / 2])
         steps.append({"lift": lift.to_dict()})
         held = rb.backend.holding()
         ok = bool(held) and lift.ok
-        msg = f"picked {held}" if ok else "grasp failed: gripper is empty after lifting"
+        if ok:
+            msg = f"picked {held}"
+        elif held:
+            msg = f"holding {held} but the lift failed: {lift.message}"
+        else:
+            msg = "grasp failed: gripper is empty after lifting"
         return {"ok": ok, "message": msg, "holding": held, "gripper_width_m": g.get("width_m"), "target": name}
 
     def place(self, target, drop_height: float = 0.01) -> dict:
@@ -195,7 +207,7 @@ class Skills:
             surface = pos[2]
         goal = np.array([pos[0], pos[1], surface + held_h / 2 + drop_height])
         steps = []
-        for label, fn in (("carry", lambda: rb.move_to(goal + [0, 0, APPROACH_H])),
+        for label, fn in (("carry", lambda: rb.move_to(goal + [0, 0, self.approach_h])),
                           ("lower", lambda: rb.move_linear(goal))):
             r = fn()
             steps.append({label: r.to_dict()})
@@ -203,7 +215,7 @@ class Skills:
                 return {"ok": False, "message": f"place failed at {label}: {r.message}", "reasons": r.reasons,
                         "steps": steps, "still_holding": rb.backend.holding()}
         rb.open_gripper()
-        up = rb.move_linear(goal + [0, 0, APPROACH_H])
+        up = rb.move_linear(goal + [0, 0, self.approach_h])
         return {"ok": up.ok, "message": f"released {held or 'nothing (gripper was empty)'} at {name}",
                 "was_holding": held, "target": name}
 

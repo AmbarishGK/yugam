@@ -88,6 +88,8 @@ class SceneConfig:
     table_rgba: Optional[str] = None                  # plain table color instead of the checker
     names: dict = field(default_factory=dict)         # sim name -> name the agents see, e.g. red_cube -> red_part
     title: str = "Yugam   two arms hand over a cube"
+    arm_tasks: dict = field(default_factory=dict)     # arm name -> its own task (bimanual sorting)
+    task: str = ""                                    # default task text for this scene
 
 
 def handover_scene(seed: int = 0, gap: float = 0.75) -> SceneConfig:
@@ -118,6 +120,69 @@ def _vcyl(name, pos, r, half, rgba, axis="0 1 0") -> str:
 
 CELL_NAMES = {"red_cube": "red_part", "green_cube": "green_part",
               "blue_tray": "fixture", "purple_tray": "reject_tray"}
+
+
+SORT_COLORS = {"red": "blue", "yellow": "blue", "green": "purple", "orange": "purple"}   # part -> bin
+
+
+def _sort_names(parts) -> dict:
+    n = {f"{c}_cube": f"{c}_part" for c in parts}
+    n.update({"blue_tray": "blue_bin", "purple_tray": "purple_bin"})
+    return n
+
+
+def _sort_task(parts) -> str:
+    jobs = [f"the {c} part in the {SORT_COLORS[c]} bin" for c in parts]
+    return "Sort the parts: put " + ", ".join(jobs[:-1]) + (" and " if len(jobs) > 1 else "") + jobs[-1] + \
+        ", then park the arm."
+
+
+def sort_scene(seed: int = 0, arm: str = "so101") -> SceneConfig:
+    """Known scene practice: one arm sorts loose parts into two bins, then parks.
+    The SO-101 preset reaches little with the gripper pointing down, so its parts sit close."""
+    rng = np.random.default_rng(seed + 100)
+    j = lambda: rng.uniform(-0.008, 0.008)  # noqa: E731
+    if arm == "so101":
+        parts = ["red", "green", "yellow"]
+        pos = [(0.195 + j() / 2, -0.045 + j() / 2), (0.195 + j() / 2, 0.045 + j() / 2), (0.17 + j() / 2, 0.0 + j() / 2)]
+        trays = [TraySpec("blue_tray", "blue", (0.135, 0.125), 0.04), TraySpec("purple_tray", "purple", (0.135, -0.125), 0.04)]
+        objs = [ObjectSpec(f"{c}_cube", c, 0.016, p) for c, p in zip(parts, pos)]
+        cams = [CameraSpec("overhead", (0.15, 0, 0.7), (0, -1, 0, 1, 0, 0), 50),
+                CameraSpec("front", (0.75, 0.0, 0.45), (0, 1, 0, -0.45, 0, 0.89), 45),
+                CameraSpec("side", (0.15, -0.6, 0.35), (1, 0, 0, 0, 0.45, 0.89), 55)]
+        tc, th = (0.15, 0.0), (0.3, 0.35)
+    else:
+        parts = ["red", "green", "yellow", "orange"]
+        pos = [(0.33 + j(), -0.12 + j()), (0.45 + j(), -0.04 + j()), (0.33 + j(), 0.05 + j()), (0.45 + j(), 0.13 + j())]
+        trays = [TraySpec("blue_tray", "blue", (0.22, 0.28)), TraySpec("purple_tray", "purple", (0.22, -0.28))]
+        objs = [ObjectSpec(f"{c}_cube", c, 0.02, p) for c, p in zip(parts, pos)]
+        cams = SceneConfig().cameras
+        tc, th = (0.25, 0.0), (0.55, 0.6)
+    return SceneConfig(objects=objs, trays=trays, cameras=cams, table_center=tc, table_half=th, seed=seed,
+                       table_rgba="0.42 0.44 0.47 1", names=_sort_names(parts), task=_sort_task(parts),
+                       title="Yugam   known scene: sort parts into bins")
+
+
+def bimanual_sort_scene(seed: int = 0, gap: float = 0.6) -> SceneConfig:
+    """Two arms side by side, both facing +x (like a dual YAM station): A at y=-gap/2, B at y=+gap/2.
+    Each arm sorts the parts on its own side into its own bin, then parks."""
+    rng = np.random.default_rng(seed + 200)
+    j = lambda: rng.uniform(-0.01, 0.01)  # noqa: E731
+    h = gap / 2
+    a_parts, b_parts = ["red", "yellow"], ["green", "orange"]
+    pos = {"red": (0.3 + j(), -h + 0.1 + j()), "yellow": (0.4 + j(), -h + 0.17 + j()),
+           "green": (0.3 + j(), h - 0.1 + j()), "orange": (0.4 + j(), h - 0.17 + j())}
+    objs = [ObjectSpec(f"{c}_cube", c, 0.02, pos[c]) for c in a_parts + b_parts]
+    trays = [TraySpec("blue_tray", "blue", (0.24, -h - 0.22)), TraySpec("purple_tray", "purple", (0.24, h + 0.22))]
+    cams = [CameraSpec("overhead", (0.3, 0, 1.35), (0, -1, 0, 1, 0, 0), 60),
+            CameraSpec("front", (1.35, 0.0, 0.8), (0, 1, 0, -0.45, 0, 0.89), 55),
+            CameraSpec("side", (0.3, -1.3, 0.7), (1, 0, 0, 0, 0.45, 0.89), 60)]
+    names = _sort_names(a_parts + b_parts)
+    return SceneConfig(objects=objs, trays=trays, cameras=cams, table_center=(0.25, 0.0),
+                       table_half=(0.55, h + 0.45), seed=seed, table_rgba="0.42 0.44 0.47 1", names=names,
+                       arm_tasks={"A": _sort_task(a_parts), "B": _sort_task(b_parts)},
+                       task="Sort the parts into the bins: each arm sorts the parts on its side, then parks.",
+                       title="Yugam   known scene: two arms sort parts into bins")
 
 
 def cell_scene(seed: int = 0, gap: float = 0.75) -> SceneConfig:
