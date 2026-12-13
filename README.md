@@ -228,6 +228,7 @@ yugam/
   llm/                  Nebius client, offline planners
   policies/             learned or scripted policies (wave, LeRobot template)
   memory.py             shared scene memory, action history, earlier runs
+  mcp_server.py         Yugam as an MCP server (yugam mcp)
   names.py              scene names the agents see (red_part, fixture) and the sim names
   harness.py            builds everything for one arm or a team
   video.py              the side by side demo video
@@ -281,6 +282,24 @@ ROS 2: source your ROS 2 setup, then `build("my_arm.urdf", backend="ros2", hw_kw
 * **Track 2, industrial policies:** `yugam bench` gives success rates over seeds, arm types and drop rates. Plug a trained policy into `policies/` and compare it with the model planner on the same tasks.
 * **Track 3, humanoid benchmark:** not covered. The arm model, safety guard and agent loop could drive one humanoid arm, but there is no Unity link.
 
+## Use it from Claude or any MCP client
+
+`yugam mcp` runs Yugam as an MCP server (stdio). An MCP client, for example Claude Desktop or Claude Code, then gets the arm tools (`look`, `pick`, `place`, `verify`, `diagnose`, `move_to`, memory tools and more) plus `camera_image`, which returns a camera picture. Every call goes through the same safety guard, so the client cannot move the arm outside the limits. It needs no extra package.
+
+```bash
+yugam mcp                       # one arm6 in the sim
+yugam mcp --arm arm4 --seed 2   # another arm and table
+```
+
+Claude Code: `claude mcp add yugam -- yugam mcp` (run it inside the venv, or give the full path to `yugam`). Claude Desktop: add this to its MCP config, with your own path:
+
+```json
+{"mcpServers": {"yugam": {"command": "/path/to/yugam/.venv/bin/yugam", "args": ["mcp"],
+                          "env": {"MUJOCO_GL": "egl"}}}}
+```
+
+On a Mac use `"MUJOCO_GL": "glfw"` or leave it out. Only the protocol goes to stdout, logs go to stderr.
+
 ## Optional: Cosmos 3 Reasoner as the vision model
 
 Nemotron on Nebius stays the default. If you want NVIDIA Cosmos 3 Reasoner (`nvidia/cosmos3-nano-reasoner`, a physical reasoning model) for the second look and the rescue checks instead, use `--vision cosmos`. It is not on Nebius Token Factory, so there are two ways to reach it:
@@ -307,6 +326,7 @@ Tested here, in simulation:
 * Memory: a run remembers where the cube ended (on the tray), and the next run loads it and puts it in the prompt. A broken memory file is ignored, not fatal.
 * The demo video and `yugam preflight`, including a wrong model name and a broken `MUJOCO_GL`, against a fake Nebius endpoint.
 * The Nebius client code with a fake endpoint, both with tool calling and with the JSON fallback.
+* The MCP server: the tests speak JSON-RPC to it, and it was also checked with the official MCP Python client (version 2.3.0): list tools, pick, place, verify, camera picture, and the safety guard blocking a move below the table.
 * The Cosmos backend against a fake OpenAI compatible server: it sends the camera picture, reads `<think>` and `<answer>`, and a full cell handover uses it for the second look.
 
 Not tested:

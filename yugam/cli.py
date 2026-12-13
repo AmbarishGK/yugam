@@ -80,6 +80,11 @@ def _vision(a) -> str:
     return "nebius" if a.llm == "nebius" else "mock"
 
 
+def cmd_mcp(a) -> int:
+    from .mcp_server import main
+    return main(arm=a.arm, seed=a.seed, chaos=a.chaos, vision=a.vision, record=a.record)
+
+
 def cmd_preflight(a) -> int:
     from .preflight import run
     return run(offline=a.offline, user_gl=_USER_GL)
@@ -188,6 +193,14 @@ def main(argv=None) -> int:
     pf = sub.add_parser("preflight", help="check everything for demo day and say what to fix")
     pf.add_argument("--offline", action="store_true", help="skip the live Nebius calls")
     pf.set_defaults(fn=cmd_preflight)
+    mc = sub.add_parser("mcp", help="run Yugam as an MCP server (stdio) so Claude or another MCP client "
+                                    "can drive a sim arm through the safety guard")
+    mc.add_argument("--arm", default="arm6")
+    mc.add_argument("--seed", type=int, default=0)
+    mc.add_argument("--chaos", type=float, default=0.0)
+    mc.add_argument("--vision", default="mock", choices=["mock", "nebius", "cosmos", "off"])
+    mc.add_argument("--record", action="store_true", help="save a video when the client disconnects")
+    mc.set_defaults(fn=cmd_mcp)
     sub.add_parser("check", help="quick check of install, sim and Nebius key").set_defaults(fn=cmd_check)
     sub.add_parser("models", help="list Nebius models").set_defaults(fn=cmd_models)
     mm = sub.add_parser("memory", help="show what the arms remember from earlier runs")
