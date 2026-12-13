@@ -235,6 +235,7 @@ def build_mjcf(arms: list[tuple[str, ArmSpec]], scene: SceneConfig, rng: np.rand
     <headlight ambient="0.25 0.25 0.25" diffuse="0.25 0.25 0.25" specular="0 0 0"/>
   </visual>
   <asset>
+    <texture name="sky" type="skybox" builtin="gradient" rgb1="0.32 0.36 0.44" rgb2="0.06 0.07 0.09" width="256" height="256"/>
     <texture name="grid" type="2d" builtin="checker" rgb1="0.62 0.58 0.52" rgb2="0.58 0.54 0.48" width="256" height="256"/>
     <material name="table" texture="grid" texrepeat="6 6" reflectance="0.05"/>
   </asset>
@@ -271,9 +272,14 @@ class MujocoWorld:
         self.data = mujoco.MjData(self.model)
         self.assist_grasp = assist_grasp
         self.chaos_drop = chaos_drop
+        self.chaos_drops_left = 1   # one slip per run is enough to show a recovery
         self.cam_size = cam_size
         self._renderers: dict = {}
         self.frames: list[np.ndarray] = []
+        cams = [record_camera] if isinstance(record_camera, str) else list(record_camera or [])
+        self.record_cameras = cams
+        self.frames_by_cam: dict[str, list[np.ndarray]] = {c: [] for c in cams}
+        record_camera = cams[0] if cams else None
         self.record_camera = record_camera
         self.record_every = record_every
         self.record_size = record_size
@@ -294,7 +300,9 @@ class MujocoWorld:
             a._reset_pose()
         mujoco.mj_forward(self.model, self.data)
         self.step(0.3, record=False)
+        self.chaos_drops_left = 1
         self.frames = []
+        self.frames_by_cam = {c: [] for c in self.record_cameras}
 
     def step(self, seconds: float, record: bool = True):
         n = max(int(round(seconds / self.model.opt.timestep)), 1)
@@ -305,7 +313,11 @@ class MujocoWorld:
                 if self._since_frame >= self.record_every:
                     self._since_frame = 0.0
                     w, h = self.record_size
-                    self.frames.append(self.render(self.record_camera, w, h))
+                    for i, c in enumerate(self.record_cameras):
+                        img = self.render(c, w, h)
+                        self.frames_by_cam[c].append(img)
+                        if i == 0:
+                            self.frames.append(img)
 
     # ------------------------------------------------------------ cameras
     def _renderer(self, w, h, depth=False):
@@ -383,6 +395,7 @@ class MujocoArm(ArmBackend):
         self._drop_pending = False
         self.sim_time_moving = 0.0
 
+
     # passthroughs
     @property
     def model(self):
@@ -426,9 +439,12 @@ class MujocoArm(ArmBackend):
                 d.ctrl[aid] = qi
             self.world.step(dt)
             self.sim_time_moving += dt
-            if self._drop_pending and self._held and k > len(path) // 3:
+            if self._drop_pending and self._held and k > len(path) // 3 and self._over_open_table():
                 self._release_weld(force=True)  # the cube slips out
+                for aid in self.finger_a:          # fingers spring open so it really falls
+                    d.ctrl[aid] = self.spec.gripper.max_width / 2
                 self._drop_pending = False
+                self.world.chaos_drops_left -= 1
         self.world.step(0.25)  # settle
 
     # ------------------------------------------------------------ gripper
@@ -458,6 +474,12 @@ class MujocoArm(ArmBackend):
         bid = self.world.model.body(name).id
         return Tt.T @ (d.xpos[bid] - d.xpos[self.tool_bid])
 
+    def _over_open_table(self) -> bool:
+        """Only let a cube slip where it lands on the table, in easy reach (not on the arm itself)."""
+        base = self.spec.base_T()[:3, 3]
+        tool = self.world.data.xpos[self.tool_bid]
+        return float(np.linalg.norm((tool - base)[:2])) > 0.2
+
     def _maybe_attach(self):
         w = self.gripper_width()
         for name in self.world.obj_names:
@@ -468,7 +490,8 @@ class MujocoArm(ArmBackend):
                 self._held = name
                 if self.world.assist_grasp:
                     self._attach_weld(name)
-                if self.world.chaos_drop > 0 and self.world.rng.random() < self.world.chaos_drop:
+                if (self.world.chaos_drop > 0 and self.world.chaos_drops_left > 0
+                        and self.world.rng.random() < self.world.chaos_drop):
                     self._drop_pending = True
                 return
         self._held = None

@@ -38,6 +38,7 @@ class _Scripted(LLMClient):
         self.me, self.partner = me, partner
         self.phase = "start"
         self.retries = 0
+        self.rescues = 0
 
     def _call(self, name, content="", **args) -> AssistantTurn:
         return AssistantTurn(content=content, tool_calls=[ToolCall(name, args)])
@@ -69,17 +70,25 @@ class MockGiver(_Scripted):
             if not r.get("ok"):
                 if self.retries < 2:
                     self.retries += 1
-                    self.phase = "pick"
-                    return self._call("look", "The pick failed, looking again.")
+                    self.phase = "giver_rescue"
+                    return self._call("diagnose", "The pick failed. Asking the cameras where the cube went.",
+                                      object_name=obj)
                 self.phase = "tell_fail"
                 return self._call("send_message", "I could not pick it.", to=self.partner,
                                   text=f"I could not pick the {obj}. Stopping.")
             self.phase = "after_present"
             return self._call("present", "Holding it at the handover point.")
+        if p == "giver_rescue":
+            self.phase = "pick"
+            return self._call("look", f"It is {r.get('where')}. Looking again to pick it up.")
         if p == "tell_fail":
             self.phase = "done"
             return self._call("finish", "Stopping.", success=False, summary=f"could not pick {obj}")
         if p == "after_present":
+            if not r.get("ok") and "nothing in the gripper" in str(r.get("message")) and self.retries < 2:
+                self.retries += 1
+                self.phase = "giver_rescue"
+                return self._call("diagnose", "I dropped it on the way. Finding out where it is.", object_name=obj)
             if not r.get("ok"):
                 self.phase = "tell_fail"
                 return self._call("send_message", "I cannot reach the handover point.", to=self.partner,
@@ -175,6 +184,23 @@ class MockReceiver(_Scripted):
         if p == "after_place":
             self.phase = "after_verify"
             return self._call("verify", "Checking with the cameras.", object_name=obj, target=tray)
+        if p == "after_verify" and not r.get("success") and self.rescues < 2:
+            self.rescues += 1
+            self.phase = "rx_look"
+            return self._call("diagnose", f"Verify says no: {r.get('message')}. Finding out what happened.",
+                              object_name=obj)
+        if p == "rx_look":
+            self.phase = "rx_pick"
+            return self._call("look", f"It is {r.get('where')}. Looking again.")
+        if p == "rx_pick":
+            self.phase = "rx_after_pick"
+            return self._call("pick", f"Picking the {obj} up again.", object_name=obj)
+        if p == "rx_after_pick":
+            if r.get("ok"):
+                self.phase = "after_place"
+                return self._call("place", f"Placing it on the {tray} again.", target=tray)
+            self.phase = "after_verify"
+            return self._call("verify", "Pick failed, checking where things are.", object_name=obj, target=tray)
         if p == "after_verify":
             self.phase = "done"
             ok = bool(r.get("success"))

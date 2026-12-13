@@ -220,12 +220,13 @@ class Skills:
                + ("" if on_top else ", but it is not on top"))
         res = {"ok": True, "success": success, "message": msg, "object_pos_m": [round(x, 4) for x in op]}
         if self.vlm is not None:
-            try:
-                frame = self.robot.backend.read_camera(self._cam(None))
-                res["vlm_opinion"] = self.vlm.check(frame, f"The {object_name.replace('_', ' ')} is on the "
-                                                           f"{str(tname).replace('_', ' ')}")
-            except Exception as e:  # noqa: BLE001
-                res["vlm_opinion"] = {"error": str(e)[:200]}
+            gt = self.robot.backend.ground_truth_objects()
+            truth = None
+            if object_name in gt and tname in gt:
+                truth = bool(np.linalg.norm(gt[object_name][:2] - gt[tname][:2]) <= tol)
+            res["vision_opinion"] = self._vision_check(
+                f"The {object_name.replace('_', ' ')} is on the {str(tname).replace('_', ' ')}", truth,
+                around=tpos)
         self.log.event("verify", object=object_name, target=str(target), result=res)
         return res
 
@@ -313,11 +314,87 @@ class Skills:
         size = float(min(seen["size_m"])) if seen.get("size_m") else 0.04
         between = abs(p[0]) < 0.025 and abs(p[1]) < width / 2 + 0.01 and abs(p[2]) < 0.03
         closed_on_it = 0.5 * size < width < 1.5 * size + 0.01
-        ok = bool(between and closed_on_it)
-        return {"ok": True, "in_gripper": ok,
+        geometry_ok = bool(between and closed_on_it)
+        ok = geometry_ok
+        vision = None
+        if self.vlm is not None and geometry_ok:
+            # second, independent look by the vision model before anyone lets go
+            gt = self.robot.backend.ground_truth_objects()
+            truth = None
+            if object_name in gt:
+                truth = bool(np.linalg.norm(gt[object_name] - T[:3, 3]) < 0.03
+                             and other_robot.backend.holding() == object_name)
+            side = self._side_in_image(other_robot.kin.base_T[:3, 3])
+            vision = self._vision_check(
+                f"The {object_name.replace('_', ' ')} is held between the fingers of the robot gripper that "
+                f"comes from the {side} side of the image", truth, around=seen["position_m"])
+            if "error" not in vision:
+                ok = ok and bool(vision.get("true"))
+        out = {"ok": True, "in_gripper": ok,
                 "message": (f"camera sees {object_name} between {other_robot.spec.name}'s fingers" if ok else
                             f"camera does NOT see {object_name} held by {other_robot.spec.name}"),
                 "offset_in_their_gripper_m": [round(float(x), 3) for x in p[:3]],
-                "their_finger_gap_m": round(width, 3)}
+                "their_finger_gap_m": round(width, 3), "camera_geometry_ok": geometry_ok}
+        if vision is not None:
+            out["vision_check"] = vision
+            if geometry_ok and not ok:
+                out["message"] = f"geometry looks fine but the vision model does NOT confirm {object_name} is held"
+            elif ok:
+                out["message"] = (f"cameras and vision model both see {object_name} between "
+                                  f"{other_robot.spec.name}'s fingers")
+        self.log.event("grip_check", **out)
+        return out
+
+    def _side_in_image(self, p_world, camera: str = "front") -> str:
+        try:
+            f = self.robot.backend.read_camera(camera)
+            u, _ = f.project(p_world)
+            return "left" if u < f.rgb.shape[1] / 2 else "right"
+        except Exception:  # noqa: BLE001
+            return "other"
+
+    def _vision_check(self, statement: str, truth=None, camera: str = "front", around=None) -> dict:
+        """Ask the vision model (or its offline stand in) a yes / no question about a camera image."""
+        try:
+            cams = self.robot.backend.camera_names()
+            frame = self.robot.backend.read_camera(camera if camera in cams else self._cam(None))
+            r = self.vlm.check(frame, statement, truth=truth, around=around)
+        except Exception as e:  # noqa: BLE001
+            r = {"error": f"vision model failed: {str(e)[:160]}"}
+        r["question"] = statement
+        self.log.event("vision_check", **r)
+        return r
+
+    def diagnose(self, object_name: str) -> dict:
+        """After a failure: where is the object now? Uses all cameras, then asks the vision model."""
+        rb = self.robot
+        if rb.backend.holding() == object_name:
+            return {"ok": True, "where": "in my gripper", "advice": "carry on with the next step",
+                    "message": f"{object_name} is in my gripper"}
+        r = self.look()
+        found = next((o for o in r.get("objects", []) if o["name"] == object_name), None)
+        out = {"ok": True}
+        if found:
+            out.update(where="on the table" if found["position_m"][2] < 0.05 else "on something",
+                       position_m=found["position_m"],
+                       advice=f"pick {object_name} again from where it is now, then retry")
+        else:
+            s3 = self.locate_3d(object_name)
+            if s3.get("ok"):
+                out.update(where="in the air (probably in another gripper)", position_m=s3["position_m"],
+                           advice="ask the other arm what it is doing")
+            else:
+                out.update(where="not visible", advice="look with another camera or stop and report")
+        if self.vlm is not None:
+            try:
+                frame = rb.backend.read_camera(self._cam(None))
+                out["vision_says"] = self.vlm.describe(
+                    frame, f"A robot just failed a task with the {object_name.replace('_', ' ')}. Where is it now "
+                           f"and what likely went wrong? Two short sentences.")[:400]
+            except Exception as e:  # noqa: BLE001
+                out["vision_says"] = f"vision model failed: {str(e)[:160]}"
+        out["message"] = f"{object_name} is {out['where']}"
+        self.log.event("diagnose", object=object_name, result=out)
+        return out
 
     handover_point = (0.375, 0.0, 0.22)

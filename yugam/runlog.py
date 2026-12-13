@@ -36,6 +36,8 @@ class RunLog:
         slug = re.sub(r"[^a-z0-9]+", "-", task.lower()).strip("-")[:40] or "run"
         self.dir = Path(root) / f"{time.strftime('%Y%m%d-%H%M%S')}-{slug}"
         self.n_images = 0
+        self.frame_clock = None             # set by the sim: () -> number of video frames so far
+        self.captions: list[tuple[int, str]] = []   # (frame index, text) for the demo video
         if enabled:
             (self.dir / "images").mkdir(parents=True, exist_ok=True)
             self._f = open(self.dir / "events.jsonl", "a")
@@ -50,6 +52,8 @@ class RunLog:
         return rec
 
     def say(self, text: str):
+        if self.frame_clock is not None:
+            self.captions.append((self.frame_clock(), text))
         if not self.quiet:
             print(text, flush=True)
 

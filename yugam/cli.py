@@ -1,7 +1,10 @@
 """Command line tool.
 
-  yugam check                      is everything installed? can the sim render? is the Nebius key OK?
+  yugam preflight                  checks EVERYTHING for demo day and says plainly what to fix
+  yugam check                      quick check: install, sim render, Nebius key
   yugam models                     list models your Nebius key can use
+  yugam video                      one command: the polished side by side demo video (demo.mp4)
+  yugam video --chaos 0.5          same, but the gripper drops the cube so you see the recovery
   yugam handover                   main demo: two arms talk and hand a cube over (mock planners)
   yugam handover --llm nebius      same, but each arm is planned by a Nebius model
   yugam demo "put the red cube on the blue tray"     one arm, one task
@@ -14,6 +17,7 @@ import json
 import os
 import sys
 
+_USER_GL = os.environ.get("MUJOCO_GL", "")
 os.environ.setdefault("MUJOCO_GL", "egl")
 
 HANDOVER_TASK = "Hand the red cube from A to B, and B puts it on the blue tray."
@@ -65,10 +69,23 @@ def cmd_models(a) -> int:
     return 0
 
 
+def _vision(a) -> str:
+    """Default vision: offline stand in with mock planners, the real Nebius model with --llm nebius."""
+    if getattr(a, "vision", None):
+        return a.vision
+    return "nebius" if a.llm == "nebius" else "mock"
+
+
+def cmd_preflight(a) -> int:
+    from .preflight import run
+    return run(offline=a.offline, user_gl=_USER_GL)
+
+
 def cmd_handover(a) -> int:
     from .harness import build_team
+    polished = getattr(a, "polished", False)
     h = build_team(a.arms.split(","), seed=a.seed, gap=a.gap, chaos_drop=a.chaos, record=not a.no_video,
-                   task_name="handover")
+                   task_name="handover", vision=_vision(a), polished=polished)
     try:
         res = h.run(a.task, llm=a.llm, model=a.model, max_steps=a.max_steps)
     finally:
@@ -78,9 +95,18 @@ def cmd_handover(a) -> int:
     return 0 if res.success else 1
 
 
+def cmd_video(a) -> int:
+    a.polished = True
+    a.no_video = False
+    rc = cmd_handover(a)
+    print("Open the video above to show the judges. Run again with --seed N for another table layout.")
+    return rc
+
+
 def cmd_demo(a) -> int:
     from .harness import build, make_llm
-    h = build(a.arm, seed=a.seed, chaos_drop=a.chaos, use_vlm=a.vlm, record=not a.no_video, task_name=a.task)
+    vision = "nebius" if a.vlm else _vision(a)
+    h = build(a.arm, seed=a.seed, chaos_drop=a.chaos, vision=vision, record=not a.no_video, task_name=a.task)
     try:
         res = h.run(a.task, make_llm(a.llm, h.settings, a.model), a.max_steps)
     finally:
@@ -122,7 +148,10 @@ def cmd_bench(a) -> int:
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog="yugam", description="Agentic harness for robot arms")
     sub = p.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("check", help="check install, sim and Nebius key").set_defaults(fn=cmd_check)
+    pf = sub.add_parser("preflight", help="check everything for demo day and say what to fix")
+    pf.add_argument("--offline", action="store_true", help="skip the live Nebius calls")
+    pf.set_defaults(fn=cmd_preflight)
+    sub.add_parser("check", help="quick check of install, sim and Nebius key").set_defaults(fn=cmd_check)
     sub.add_parser("models", help="list Nebius models").set_defaults(fn=cmd_models)
 
     def common(sp):
@@ -132,19 +161,30 @@ def main(argv=None) -> int:
         sp.add_argument("--chaos", type=float, default=0.0, help="chance the gripper drops the object (0..1)")
         sp.add_argument("--max-steps", type=int, default=30)
         sp.add_argument("--no-video", action="store_true")
+        sp.add_argument("--vision", default=None, choices=["mock", "nebius", "off"],
+                        help="vision model for second looks and recovery "
+                             "(default: mock with --llm mock, nebius with --llm nebius)")
 
     h = sub.add_parser("handover", help="two arms hand a cube over (main demo)")
     common(h)
     h.add_argument("--arms", default="arm6,arm6", help="giver,receiver presets, for example arm4,arm7")
     h.add_argument("--gap", type=float, default=0.75, help="distance between the two arm bases (m)")
     h.add_argument("--task", default=HANDOVER_TASK)
+    h.add_argument("--polished", action="store_true", help="two camera side by side demo video (demo.mp4)")
     h.set_defaults(fn=cmd_handover)
+
+    v = sub.add_parser("video", help="one command: polished side by side demo video")
+    common(v)
+    v.add_argument("--arms", default="arm6,arm6")
+    v.add_argument("--gap", type=float, default=0.75)
+    v.add_argument("--task", default=HANDOVER_TASK)
+    v.set_defaults(fn=cmd_video)
 
     d = sub.add_parser("demo", help="one arm does one task")
     common(d)
     d.add_argument("task", nargs="?", default="put the red cube on the blue tray")
     d.add_argument("--arm", default="arm6", help="arm3..arm7, so101, or a .urdf path")
-    d.add_argument("--vlm", action="store_true", help="also use the Nebius vision model")
+    d.add_argument("--vlm", action="store_true", help="same as --vision nebius")
     d.set_defaults(fn=cmd_demo)
 
     b = sub.add_parser("bench", help="success rate over seeds")

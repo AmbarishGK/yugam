@@ -126,6 +126,9 @@ class MockPlanner(LLMClient):
                 self.phase = "next_job"
                 return self.chat(messages, tools)
             return self._retry_or_skip(f"verify said no: {res.get('message')}")
+        if self.phase == "after_diagnose":
+            self.phase = "relook"
+            return self._call("look", f"Diagnosis: {res.get('where')}. {res.get('advice', '')}".strip())
         if self.phase == "relook":
             self.phase = "after_pick"
             return self._call("pick", "Trying the pick again.", object_name=job[1])
@@ -134,8 +137,10 @@ class MockPlanner(LLMClient):
     def _retry_or_skip(self, why: str) -> AssistantTurn:
         if self.retries < self.max_retries:
             self.retries += 1
-            self.phase = "relook"
-            return self._call("look", f"{why}. Looking again before retry {self.retries}.")
+            self.phase = "after_diagnose"
+            job = self.jobs[self.job_i]
+            return self._call("diagnose", f"{why}. Finding out what happened before retry {self.retries}.",
+                              object_name=job[1])
         self.results.append(False)
         self.job_i += 1
         self.retries = 0

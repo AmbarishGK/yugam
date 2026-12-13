@@ -2,7 +2,7 @@
 
 Yugam is an agentic harness for robot arms. A language model plans, calls tools, looks through cameras, and checks its own work. Every move goes through a safety guard before it reaches the robot.
 
-The main demo: **two arms that talk to each other and hand a cube over.** Arm A picks the cube and holds it out. It tells arm B where it is. Arm B finds the cube with its own camera view, takes it and says "got it". A then checks with the cameras that the cube is really between B's fingers, and only then lets go. B puts the cube on a tray and checks with the camera that it landed.
+The main demo: **two arms that talk to each other and hand a cube over.** Arm A picks the cube and holds it out. It tells arm B where it is. Arm B finds the cube with its own camera view, takes it and says "got it". A then checks with the cameras that the cube is really between B's fingers, and asks a vision model for a second look. Only when both agree does A let go. B puts the cube on a tray and checks with the camera that it landed. If a cube slips, the arm asks the cameras and the vision model where it went, picks it up again and carries on.
 
 ![handover](docs/handover.png)
 
@@ -19,7 +19,10 @@ It runs on a laptop with the MuJoCo simulator. It works offline with built in ru
 | Team | One agent per arm. A shared message channel (`send_message`, `wait_for_message`) and a shared board (`team_status`: where every arm is, what it holds, what anyone has seen). |
 | Safety guard | Joint limits, biggest allowed joint jump, speed limits, workspace box, table height, keep out zones, distance to the other arm, and an optional "ask a human" mode. |
 | Hardware hooks | LeRobot SO-101 (dry run by default) and ROS 2 `ros2_control` arms. Not tested on real robots yet. |
+| Vision model | Nemotron 3.5 Super VL through Nebius gives a second look before the giver lets go, and helps find a dropped cube. An offline stand in does the same job without a key, so every step runs offline. |
 | Logs | Every run writes `runs/<time>-<task>/`: events, camera pictures with detections, a video, and a summary. |
+| Demo video | `yugam video` makes `demo.mp4`: the front camera, the overhead camera and what both arms think, do and say, side by side, with the result at the end. |
+| Preflight | `yugam preflight` checks the install, the sim, rendering, video, the Nebius key and the model names, and says plainly what to fix. |
 
 ## Setup
 
@@ -32,14 +35,21 @@ python -m venv .venv
 source .venv/bin/activate
 pip install -e ".[dev]"
 cp .env.example .env        # then put your Nebius key in .env
-yugam check
+yugam preflight
 ```
 
-`yugam check` tells you if the simulator can draw pictures and if your Nebius key works.
+`yugam preflight` checks everything you need on demo day, in about 10 seconds:
 
-If the picture check fails:
+1. Python and every package, including the video writer.
+2. Which way of drawing sim pictures works on this machine (`MUJOCO_GL` egl, osmesa or glfw).
+3. A full offline handover, writing an MP4, and that the `runs/` folder is writable.
+4. With a key: the key works, your planner and vision model names exist, the planner can call a tool, and the vision model can see a red cube in a sim picture.
 
-* Linux with no screen: `export MUJOCO_GL=egl`. If that fails, install Mesa (`sudo apt install libegl1 libgl1 libosmesa6`) or try `MUJOCO_GL=osmesa`.
+Each problem comes with a "Fix:" line. It ends with "Ready" or a numbered list of what to fix. Use `yugam preflight --offline` to skip the Nebius calls.
+
+If drawing pictures fails, preflight tells you what to do. In short:
+
+* Linux with no screen: `export MUJOCO_GL=egl`. If that fails, `sudo apt install -y libegl1 libgl1 libosmesa6 xvfb` and try `MUJOCO_GL=osmesa`. Last option, a virtual screen: `Xvfb :99 &` then `export DISPLAY=:99 MUJOCO_GL=glfw`.
 * Mac: `export MUJOCO_GL=glfw`.
 
 The key lives only in `.env`. That file is in `.gitignore`. Never commit it.
@@ -60,19 +70,37 @@ You will see each arm think, call tools and send messages:
 [B] [tool] receive({"object_name": "red_cube"})
 [B] [tool] send_message({"to": "A", "text": "got it: I am holding the red_cube, you can let go"})
 [A] [tool] check_partner_grip({"object_name": "red_cube", "partner": "B"})
+[A]    -> {"ok": true, "message": "cameras and vision model both see red_cube between B's fingers", ...}
 [A] [tool] release_and_retreat({})
 [B] [tool] verify({"object_name": "red_cube", "target": "blue_tray"})
 [team done] success=True (camera checked)
 ```
 
-The video is saved in `runs/.../video.gif`.
+A short video is saved in `runs/.../video.gif`.
+
+**The demo video for judges, one command:**
+
+```bash
+yugam video                  # makes runs/.../demo.mp4 (1280x720)
+yugam video --chaos 0.5      # the gripper drops the cube once, and you see the arm recover
+yugam video --seed 4 --arms arm4,arm7
+```
+
+The video shows the front camera, the overhead camera and a panel with what each arm thinks, which tools it calls, the results (green for ok, red for failed) and the messages between the arms (yellow). The bottom bar shows what each arm is doing. The result is shown at the end. `yugam handover --polished` does the same.
+
+![demo video frame](docs/demo_frame.png)
+
+Recovery: with `--chaos 0.5` a held cube slips once. The arm calls `diagnose`, which looks with all cameras and asks the vision model where the cube is and what went wrong. Then it picks the cube up again. This is the "vision helps only when something fails" part.
 
 Same demo, but each arm is planned by a Nebius model:
 
 ```bash
 yugam handover --llm nebius
 yugam handover --llm nebius --model zai-org/GLM-5.4
+yugam video --llm nebius --chaos 0.5
 ```
+
+With `--llm nebius` the second look and the recovery use the real Nemotron vision model. With the offline planners they use the offline stand in. Pick either one with `--vision mock`, `--vision nebius` or `--vision off`.
 
 Arms with a different number of joints work together too:
 
@@ -111,7 +139,7 @@ Nebius Token Factory speaks the OpenAI API. Yugam uses:
 
 Run `yugam models` to see what your key can use, and change them in `.env`. If a model does not support tool calling, Yugam switches to a plain JSON format by itself.
 
-The defaults come from the Nebius model page. They were not tried with a real key while building this, so run `yugam check` first.
+The defaults come from the Nebius model page. They were not tried with a real key while building this, so run `yugam preflight` first. It tells you if a name is wrong and which names from your list are close.
 
 ## How it fits together
 
@@ -163,6 +191,8 @@ yugam/
   llm/                  Nebius client, offline planners
   policies/             learned or scripted policies (wave, LeRobot template)
   harness.py            builds everything for one arm or a team
+  video.py              the side by side demo video
+  preflight.py          the demo day checks
   cli.py                the yugam command
 tests/                  all tests run offline
 ```
@@ -218,17 +248,20 @@ Tested here, in simulation:
 
 * Inverse kinematics on all presets, URDF round trip, safety guard rules.
 * One arm: pick and place, sorting, stacking on 3 to 7 joint arms, verified by the camera.
-* Two arms: handover passes on every combination tried (arm6 with arm6, arm4 with arm7, arm5 with arm6, arm7 with arm7, and more, several seeds each). If the receiver fails, or says it has the cube when it does not, the giver keeps holding the cube.
+* Two arms: handover passes on every combination tried (arm6 with arm6, arm4 with arm7, arm5 with arm6, arm7 with arm7, and more, several seeds each). If the receiver fails, or says it has the cube when it does not, or the vision model does not agree, the giver keeps holding the cube.
+* Recovery: with `--chaos 0.5` the handover and one arm tasks succeeded on every seed tried, after the cube slipped.
+* The demo video and `yugam preflight`, including a wrong model name and a broken `MUJOCO_GL`, against a fake Nebius endpoint.
 * The Nebius client code with a fake endpoint, both with tool calling and with the JSON fallback.
 
 Not tested:
 
 * Real Nebius calls and model quality (no key was used while building). Model names may need a change.
-* The Nebius vision model for pointing and checking.
+* The real Nemotron vision model for the second look, recovery, pointing and checking. Offline, a stand in that reads the sim answers instead, so it is always right. The real model may be slower and sometimes wrong. If it says no, the giver keeps holding the cube, which is safe.
 * SO-101, ROS 2 and the LeRobot policy template on real robots.
 
 Known limits:
 
+* With `--chaos`, a cube slips at most once per run, and only over the open table.
 * In the sim, arms take turns moving. They do not move at the same time.
 * Grasping in the sim uses a helper that locks the cube to the gripper once it is well inside the fingers. Real grippers need real grasp checks.
 * The color detector only knows red, green, blue, yellow, purple and orange. Use `locate` with the vision model for other things.

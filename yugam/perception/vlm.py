@@ -62,10 +62,64 @@ class VLMPerception:
                                  "(left/right/near/far from the robot base). Be short."))
         return self.client.ask_image(frame.rgb, prompt, model=self.model, max_tokens=500)
 
-    def check(self, frame: CameraFrame, statement: str) -> dict:
+    def check(self, frame: CameraFrame, statement: str, truth: Optional[bool] = None,
+              around=None) -> dict:
+        """Yes / no judgement of a statement about the image. around = a world point to zoom in on.
+        truth is ignored here (only the offline stand in uses it)."""
+        rgb = crop_around(frame, around) if around is not None else frame.rgb
         prompt = (f"Look at the image and judge this statement: \"{statement}\". "
                   'Reply JSON only: {"true": true or false, "confidence": 0..1, "reason": "short"}')
-        text = self.client.ask_image(frame.rgb, prompt, model=self.model, json_mode=True)
+        text = self.client.ask_image(rgb, prompt, model=self.model, json_mode=True)
         obj = extract_json(text) or {}
-        return {"true": bool(obj.get("true")), "confidence": obj.get("confidence"),
-                "reason": obj.get("reason", text[:200])}
+        val = obj.get("true")
+        if isinstance(val, str):
+            val = val.strip().lower() in ("true", "yes")
+        return {"true": bool(val), "confidence": obj.get("confidence"),
+                "reason": str(obj.get("reason", text[:200]))[:200], "by": self.model}
+
+    @property
+    def label(self) -> str:
+        return f"nebius:{self.model}"
+
+
+def crop_around(frame: CameraFrame, point, half: int = 140) -> np.ndarray:
+    """Zoom the image around a world point (helps a vision model look at the right spot)."""
+    from PIL import Image
+    h, w = frame.rgb.shape[:2]
+    try:
+        u, v = frame.project(point)
+    except Exception:  # noqa: BLE001
+        return frame.rgb
+    if not (np.isfinite(u) and np.isfinite(v)):
+        return frame.rgb
+    u0, v0 = int(np.clip(u - half, 0, max(w - 2 * half, 0))), int(np.clip(v - half, 0, max(h - 2 * half, 0)))
+    crop = frame.rgb[v0:v0 + 2 * half, u0:u0 + 2 * half]
+    return np.asarray(Image.fromarray(crop).resize((512, 512)))
+
+
+class MockVLM:
+    """Offline stand in for the vision model, so every vision step runs without a key.
+    It answers from the simulator's true object positions (the caller passes truth), so it is
+    always right. Use it to test the flow; use VLMPerception with a real model for the demo."""
+
+    model = "offline-stand-in"
+    label = "offline stand in (sim truth)"
+
+    def __init__(self, truth_fn=None):
+        self.truth_fn = truth_fn          # () -> {name: xyz} from the sim, for describe()
+
+    def check(self, frame: CameraFrame, statement: str, truth: Optional[bool] = None, around=None) -> dict:
+        if truth is None:
+            return {"true": False, "confidence": 0.0, "reason": "offline stand in cannot judge this", "by": self.label}
+        return {"true": bool(truth), "confidence": 0.9,
+                "reason": ("looks right" if truth else "does not look right") + " (sim truth)", "by": self.label}
+
+    def describe(self, frame: CameraFrame, question: str = "") -> str:
+        if not self.truth_fn:
+            return "offline stand in: no scene data"
+        objs = self.truth_fn()
+        return "offline stand in sees: " + ", ".join(
+            f"{n} at ({p[0]:.2f}, {p[1]:.2f}, {p[2]:.2f})" for n, p in objs.items() if "tray" not in n)
+
+    def point(self, frame: CameraFrame, description: str) -> dict:
+        return {"found": False, "error": "offline stand in does not point; use the color detector"}

@@ -113,6 +113,12 @@ def build_tools(skills: Skills, policies: Optional[PolicyRegistry] = None) -> To
                  ["object_name", "target"]),
             lambda object_name, target: skills.verify(object_name, target))
 
+    reg.add("diagnose",
+            "Use after a step fails (empty gripper, verify false). Looks with the cameras and asks the vision "
+            "model where the object is now and what went wrong. Returns where it is and what to try next.",
+            _obj({"object_name": {"type": "string"}}, ["object_name"]),
+            lambda object_name: skills.diagnose(object_name))
+
     reg.add("move_to",
             "Move the tool (point between the fingertips) to x, y, z meters in the robot base frame. "
             "top_down=true keeps the gripper pointing down. Every move is checked by the safety guard.",

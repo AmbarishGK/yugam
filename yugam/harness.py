@@ -54,6 +54,7 @@ def make_llm(kind: str, settings: Settings, model: Optional[str] = None) -> LLMC
 
 def build(arm: str = "arm6", backend: str = "sim", *, seed: int = 0, chaos_drop: float = 0.0,
           assist_grasp: bool = True, keep_out: Optional[list[Box]] = None, use_vlm: bool = False,
+          vision: Optional[str] = None,
           settings: Optional[Settings] = None, task_name: str = "", log: bool = True, quiet: bool = False,
           record: bool = True, require_approval: bool = False, hw_kwargs: Optional[dict] = None) -> Harness:
     settings = settings or Settings.from_env()
@@ -73,11 +74,8 @@ def build(arm: str = "arm6", backend: str = "sim", *, seed: int = 0, chaos_drop:
         raise ValueError(f"unknown backend {backend} (sim, so101, ros2)")
     robot = Robot(be, safety)
     runlog = RunLog(settings.runs_dir, task_name, enabled=log, quiet=quiet)
-    vlm = None
-    if use_vlm:
-        from .llm.client import NebiusClient
-        from .perception.vlm import VLMPerception
-        vlm = VLMPerception(NebiusClient(settings, model=settings.vlm_model), settings.vlm_model)
+    vision = vision or ("nebius" if use_vlm else "off")
+    vlm = make_vision(vision, settings, getattr(be, "ground_truth_objects", None))
     skills = Skills(robot, runlog, vlm)
     policies = default_policies()
     tools = build_tools(skills, policies)
@@ -97,6 +95,9 @@ class TeamHarness:
     settings: Settings
     roles: dict
     handover_point: tuple
+    vision_label: str = "off"
+    planner_label: str = "mock"
+    last_result: object = None
 
     def team(self, llms: dict, max_steps: int = 30, max_rounds: int = 80):
         from .team.runner import Team, team_prompt
@@ -108,12 +109,32 @@ class TeamHarness:
 
     def run(self, task: str, llm: str = "mock", model: Optional[str] = None, max_steps: int = 30):
         llms = make_team_llms(llm, list(self.robots), self.roles, self.settings, model)
+        self.planner_label = "offline rule planners" if llm == "mock" else (model or self.settings.planner_model)
         res = self.team(llms, max_steps).run(task)
+        self.last_result = res
+        self.log.summary(**res.to_dict())
         return res
 
-    def close(self, save_video: bool = True) -> Optional[str]:
-        path = self.log.video(self.world.frames) if save_video and getattr(self.world, "frames", None) else None
-        self.world.close()
+    def close(self, save_video: bool = True, polished: Optional[bool] = None) -> Optional[str]:
+        """Save the video (polished demo MP4 if both cameras were recorded, else a GIF) and clean up."""
+        path = None
+        w = self.world
+        if save_video and self.log.enabled and getattr(w, "frames", None):
+            if polished is None:
+                polished = len(getattr(w, "record_cameras", [])) > 1
+            if polished:
+                from .video import compose
+                r = self.last_result
+                ok = None if r is None else r.success
+                text = {True: "SUCCESS  (checked by camera)", False: "FAILED", None: "NOT CHECKED"}[ok]
+                cams = w.record_cameras
+                path = compose(w.frames_by_cam[cams[0]], w.frames_by_cam.get(cams[1]), self.log.captions,
+                               str(self.log.dir / "demo"), title="Yugam   two arms hand over a cube",
+                               subtitle=f"planner: {self.planner_label}   vision: {self.vision_label}",
+                               arms=list(self.robots), result_text=text, success=ok)
+            else:
+                path = self.log.video(w.frames)
+        w.close()
         self.log.close()
         return path
 
@@ -133,7 +154,9 @@ def make_team_llms(kind: str, members: list[str], roles: dict, settings: Setting
 def build_team(arms=("arm6", "arm6"), names=("A", "B"), *, gap: float = 0.75, seed: int = 0,
                settings: Optional[Settings] = None, task_name: str = "handover", log: bool = True,
                quiet: bool = False, record: bool = True, chaos_drop: float = 0.0,
-               roles: Optional[dict] = None) -> TeamHarness:
+               roles: Optional[dict] = None, vision: str = "mock", polished: bool = False) -> TeamHarness:
+    """vision: "mock" (offline stand in), "nebius" (real vision model) or "off".
+    polished: record front and overhead cameras for the side by side demo video."""
     """Two arms facing each other across a table, gap meters apart (base to base)."""
     import numpy as np
 
@@ -147,9 +170,14 @@ def build_team(arms=("arm6", "arm6"), names=("A", "B"), *, gap: float = 0.75, se
     specs = [load_arm(arms[0]).placed((0, 0, 0), 0.0, names[0]),
              load_arm(arms[1]).placed((gap, 0, 0), np.pi, names[1])]
     prefixes = [f"{n.lower()}_" for n in names]
+    rec = (["front", "overhead"] if polished else "front") if record else None
     world = MujocoWorld(list(zip(prefixes, specs)), handover_scene(seed=seed, gap=gap),
-                        chaos_drop=chaos_drop, record_camera="front" if record else None)
+                        chaos_drop=chaos_drop, record_camera=rec,
+                        record_size=(640, 480) if polished else (480, 360))
     runlog = RunLog(settings.runs_dir, task_name, enabled=log, quiet=quiet)
+    if record:
+        runlog.frame_clock = lambda: len(world.frames)
+    vlm = make_vision(vision, settings, world.ground_truth_objects)
     robots = {n: Robot(world.arm(p), SafetyConfig()) for n, p in zip(names, prefixes)}
     for n, rb in robots.items():   # each guard knows where the other arms are
         rb.guard.cfg.other_arms = [o.link_points for m, o in robots.items() if m != n]
@@ -158,8 +186,23 @@ def build_team(arms=("arm6", "arm6"), names=("A", "B"), *, gap: float = 0.75, se
     hp = (gap / 2, 0.0, 0.22)
     skills, tools = {}, {}
     for n, rb in robots.items():
-        sk = Skills(rb, runlog)
+        sk = Skills(rb, runlog, vlm)
         skills[n] = sk
         tools[n] = add_team_tools(build_tools(sk, default_policies()), n, sk, bus, board, hp)
     roles = roles or {names[0]: "giver", names[1]: "receiver"}
-    return TeamHarness(world, robots, skills, tools, bus, board, runlog, settings, roles, hp)
+    return TeamHarness(world, robots, skills, tools, bus, board, runlog, settings, roles, hp,
+                       vision_label=getattr(vlm, "label", "off") if vlm else "off")
+
+
+def make_vision(kind: str, settings: Settings, truth_fn=None):
+    """The vision model used for second looks and rescue: offline stand in, Nebius, or none."""
+    if kind in (None, "off", "none"):
+        return None
+    if kind == "mock":
+        from .perception.vlm import MockVLM
+        return MockVLM(truth_fn)
+    if kind == "nebius":
+        from .llm.client import NebiusClient
+        from .perception.vlm import VLMPerception
+        return VLMPerception(NebiusClient(settings, model=settings.vlm_model), settings.vlm_model)
+    raise ValueError(f"unknown vision '{kind}' (use mock, nebius or off)")
