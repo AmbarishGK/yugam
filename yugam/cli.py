@@ -6,7 +6,8 @@
   yugam video                      one command: the polished side by side demo video (demo.mp4)
   yugam video --chaos 0.5          same, but the gripper drops the cube so you see the recovery
   yugam memory                     what the arms remember from earlier runs (--clear to forget)
-  yugam handover                   main demo: two arms talk and hand a cube over (mock planners)
+  yugam handover                   main demo: industrial cell, arm A hands a part to arm B for the fixture
+  yugam handover --scene cubes     the plain cube version (fallback)
   yugam handover --llm nebius      same, but each arm is planned by a Nebius model
   yugam demo "put the red cube on the blue tray"     one arm, one task
   yugam bench                      success rate over many seeds and arm types
@@ -22,6 +23,8 @@ _USER_GL = os.environ.get("MUJOCO_GL", "")
 os.environ.setdefault("MUJOCO_GL", "egl")
 
 HANDOVER_TASK = "Hand the red cube from A to B, and B puts it on the blue tray."
+CELL_TASK = ("Move the red part from station 1 to station 2: A picks it from the infeed conveyor and hands it "
+             "to B, and B loads it into the fixture.")
 
 
 def cmd_check(a) -> int:
@@ -87,9 +90,10 @@ def cmd_handover(a) -> int:
     polished = getattr(a, "polished", False)
     h = build_team(a.arms.split(","), seed=a.seed, gap=a.gap, chaos_drop=a.chaos, record=not a.no_video,
                    task_name="handover", vision=_vision(a), polished=polished,
-                   memory="off" if a.no_memory else "auto")
+                   memory="off" if a.no_memory else "auto", scene=a.scene)
+    task = a.task or (CELL_TASK if a.scene == "cell" else HANDOVER_TASK)
     try:
-        res = h.run(a.task, llm=a.llm, model=a.model, max_steps=a.max_steps)
+        res = h.run(task, llm=a.llm, model=a.model, max_steps=a.max_steps)
     finally:
         video = h.close(save_video=not a.no_video)
     print(f"\nResult: {'SUCCESS' if res.success else 'FAILED' if res.success is False else 'NOT CHECKED'}"
@@ -152,8 +156,9 @@ def cmd_bench(a) -> int:
     rows = []
     for arms in a.teams.split(";"):
         for seed in range(a.seeds):
-            h = build_team(arms.split(","), seed=seed, quiet=True, log=False, record=False, chaos_drop=a.chaos)
-            r = h.run(HANDOVER_TASK, llm=a.llm, model=a.model)
+            h = build_team(arms.split(","), seed=seed, quiet=True, log=False, record=False, chaos_drop=a.chaos,
+                           scene=a.scene)
+            r = h.run(CELL_TASK if a.scene == "cell" else HANDOVER_TASK, llm=a.llm, model=a.model)
             h.close(save_video=False)
             rows.append(("handover " + arms, seed, bool(r.success)))
             print(f"handover {arms:12s} seed {seed}: {'ok' if r.success else 'FAIL'}", flush=True)
@@ -206,7 +211,10 @@ def main(argv=None) -> int:
     common(h)
     h.add_argument("--arms", default="arm6,arm6", help="giver,receiver presets, for example arm4,arm7")
     h.add_argument("--gap", type=float, default=0.75, help="distance between the two arm bases (m)")
-    h.add_argument("--task", default=HANDOVER_TASK)
+    h.add_argument("--task", default=None, help="default: move the red part into the fixture (cell) "
+                                                 "or the red cube onto the blue tray (cubes)")
+    h.add_argument("--scene", default="cell", choices=["cell", "cubes"],
+                   help="cell: industrial cell with conveyor and fixture (default). cubes: plain table, the fallback")
     h.add_argument("--polished", action="store_true", help="two camera side by side demo video (demo.mp4)")
     h.set_defaults(fn=cmd_handover)
 
@@ -214,7 +222,8 @@ def main(argv=None) -> int:
     common(v)
     v.add_argument("--arms", default="arm6,arm6")
     v.add_argument("--gap", type=float, default=0.75)
-    v.add_argument("--task", default=HANDOVER_TASK)
+    v.add_argument("--task", default=None)
+    v.add_argument("--scene", default="cell", choices=["cell", "cubes"])
     v.set_defaults(fn=cmd_video)
 
     d = sub.add_parser("demo", help="one arm does one task")
@@ -231,6 +240,7 @@ def main(argv=None) -> int:
     b.add_argument("--teams", default="arm6,arm6;arm4,arm7")
     b.add_argument("--single", default="arm4,arm6")
     b.add_argument("--chaos", type=float, default=0.0)
+    b.add_argument("--scene", default="cell", choices=["cell", "cubes"])
     b.add_argument("--json", action="store_true")
     b.set_defaults(fn=cmd_bench)
 

@@ -2,9 +2,11 @@
 
 Yugam is an agentic harness for robot arms. A language model plans, calls tools, looks through cameras, and checks its own work. Every move goes through a safety guard before it reaches the robot.
 
-The main demo: **two arms that talk to each other and hand a cube over.** Arm A picks the cube and holds it out. It tells arm B where it is. Arm B finds the cube with its own camera view, takes it and says "got it". A then checks with the cameras that the cube is really between B's fingers, and asks a vision model for a second look. Only when both agree does A let go. B puts the cube on a tray and checks with the camera that it landed. If a cube slips, the arm asks the cameras and the vision model where it went, picks it up again and carries on.
+The main demo is a small **industrial work cell**. Station 1 (arm A) takes a part off an infeed conveyor. Station 2 (arm B) loads it into a fixture. The part moves between the stations by a handover between the two arms, who talk to each other and check with cameras at every step. There is also a reject tray at station 1. The plain cube version of the same demo is kept as a fallback (`--scene cubes`).
 
-![handover](docs/handover.png)
+How the handover works (the cube version uses the same steps, with "cube" for "part" and "blue tray" for "fixture"). Arm A picks the part and holds it out. It tells arm B where it is. Arm B finds the part with its own camera view, takes it and says "got it". A then checks with the cameras that the part is really between B's fingers, and asks a vision model for a second look. Only when both agree does A let go. B loads the part into the fixture and checks with the camera that it is there. If a part slips, the arm asks the cameras and the vision model where it went, picks it up again and carries on.
+
+![industrial cell](docs/cell_frame.png)
 
 It runs on a laptop with the MuJoCo simulator. It works offline with built in rule based planners, or with real models through Nebius Token Factory.
 
@@ -56,23 +58,28 @@ The key lives only in `.env`. That file is in `.gitignore`. Never commit it.
 
 ## Run the demos
 
-Main demo, two arms, offline planners:
+Main demo, the industrial cell, offline planners:
 
 ```bash
-yugam handover
+yugam handover                    # industrial cell (default)
+yugam handover --scene cubes      # plain cube version, the fallback
 ```
+
+In the cell the agents see the names `red_part`, `fixture` and `reject_tray`, and their prompt says which station has what. The physics are exactly the same as the cube scene, so the cell is just as reliable. Only the look and the names change. Inside, a small name layer (`yugam/names.py`) turns these names into the sim's color names and back.
 
 You will see each arm think, call tools and send messages:
 
 ```
 [A] [tool] present({})
-[A] [tool] send_message({"to": "B", "text": "ready: I am holding the red_cube at the handover point, take it", ...})
-[B] [tool] receive({"object_name": "red_cube"})
-[B] [tool] send_message({"to": "A", "text": "got it: I am holding the red_cube, you can let go"})
-[A] [tool] check_partner_grip({"object_name": "red_cube", "partner": "B"})
-[A]    -> {"ok": true, "message": "cameras and vision model both see red_cube between B's fingers", ...}
+[A] [tool] send_message({"to": "B", "text": "ready: I am holding the red_part at the handover point, take it", ...})
+[B] [tool] recall({"object_name": "red_part"})
+[B] [tool] receive({"object_name": "red_part"})
+[B] [tool] send_message({"to": "A", "text": "got it: I am holding the red_part, you can let go"})
+[A] [tool] check_partner_grip({"object_name": "red_part", "partner": "B"})
+[A]    -> {"ok": true, "message": "cameras and vision model both see red_part between B's fingers", ...}
 [A] [tool] release_and_retreat({})
-[B] [tool] verify({"object_name": "red_cube", "target": "blue_tray"})
+[B] [tool] place({"target": "fixture"})
+[B] [tool] verify({"object_name": "red_part", "target": "fixture"})
 [team done] success=True (camera checked)
 ```
 
@@ -82,7 +89,8 @@ A short video is saved in `runs/.../video.gif`.
 
 ```bash
 yugam video                  # makes runs/.../demo.mp4 (1280x720)
-yugam video --chaos 0.5      # the gripper drops the cube once, and you see the arm recover
+yugam video --chaos 0.5      # the gripper drops the part once, and you see the arm recover
+yugam video --scene cubes    # the plain cube version
 yugam video --seed 4 --arms arm4,arm7
 ```
 
@@ -220,6 +228,7 @@ yugam/
   llm/                  Nebius client, offline planners
   policies/             learned or scripted policies (wave, LeRobot template)
   memory.py             shared scene memory, action history, earlier runs
+  names.py              scene names the agents see (red_part, fixture) and the sim names
   harness.py            builds everything for one arm or a team
   video.py              the side by side demo video
   preflight.py          the demo day checks
@@ -268,7 +277,7 @@ ROS 2: source your ROS 2 setup, then `build("my_arm.urdf", backend="ros2", hw_kw
 
 ## Hackathon tracks
 
-* **Track 1, agentic harness:** this whole repo. Planning model, tool calling, sim, perception, safety, and two arms that coordinate through messages and shared vision.
+* **Track 1, agentic harness:** this whole repo, shown on an industrial part transfer. Planning model, tool calling, sim, perception, safety, and two arms that coordinate through messages and shared vision.
 * **Track 2, industrial policies:** `yugam bench` gives success rates over seeds, arm types and drop rates. Plug a trained policy into `policies/` and compare it with the model planner on the same tasks.
 * **Track 3, humanoid benchmark:** not covered. The arm model, safety guard and agent loop could drive one humanoid arm, but there is no Unity link.
 
@@ -280,6 +289,7 @@ Tested here, in simulation:
 * One arm: pick and place, sorting, stacking on 3 to 7 joint arms, verified by the camera.
 * Two arms: handover passes on every combination tried (arm6 with arm6, arm4 with arm7, arm5 with arm6, arm7 with arm7, and more, several seeds each). If the receiver fails, or says it has the cube when it does not, or the vision model does not agree, the giver keeps holding the cube.
 * Recovery: with `--chaos 0.5` the handover and one arm tasks succeeded on every seed tried, after the cube slipped.
+* Industrial cell: every combination and seed tried passes (arm6 with arm6, arm4 with arm7, arm5 with arm6), also with `--chaos 0.5`. The cube scene still passes too.
 * Memory: a run remembers where the cube ended (on the tray), and the next run loads it and puts it in the prompt. A broken memory file is ignored, not fatal.
 * The demo video and `yugam preflight`, including a wrong model name and a broken `MUJOCO_GL`, against a fake Nebius endpoint.
 * The Nebius client code with a fake endpoint, both with tool calling and with the JSON fallback.

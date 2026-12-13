@@ -14,8 +14,20 @@ from .mock import COLORS
 
 
 def parse_handover(task: str) -> tuple[str, Optional[str]]:
+    """Object and target from the task text. Knows the cube scene (red cube, blue tray) and the
+    industrial cell (red part, fixture, reject tray)."""
     t = task.lower()
-    obj = next((f"{c}_cube" for c in COLORS if re.search(rf"\b{c} (cube|block)", t)), "red_cube")
+    m = next((re.search(rf"\b{c} (cube|block|part)", t) for c in COLORS if re.search(rf"\b{c} (cube|block|part)", t)),
+             None)
+    if m:
+        color, word = m.group(0).split()
+        obj = f"{color}_{'part' if word == 'part' else 'cube'}"
+    else:
+        obj = "red_part" if "part" in t else "red_cube"
+    if "fixture" in t:
+        return obj, "fixture"
+    if "reject" in t:
+        return obj, "reject_tray"
     m = re.search(r"(?:on|in|into|onto|to) (?:the )?(\w+) tray", t)
     tray = f"{m.group(1)}_tray" if m and m.group(1) in COLORS else None
     return obj, tray
@@ -74,7 +86,7 @@ class MockGiver(_Scripted):
                 if self.retries < 2:
                     self.retries += 1
                     self.phase = "giver_rescue"
-                    return self._call("diagnose", "The pick failed. Asking the cameras where the cube went.",
+                    return self._call("diagnose", f"The pick failed. Asking the cameras where the {obj} went.",
                                       object_name=obj)
                 self.phase = "tell_fail"
                 return self._call("send_message", "I could not pick it.", to=self.partner,

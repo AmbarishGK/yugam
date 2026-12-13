@@ -42,6 +42,7 @@ class Memory:
         self.timeline: list[tuple[int, list[str]]] = []   # (video frame, overlay lines) for the demo video
         self.frame_clock: Optional[Callable[[], int]] = None
         self.past: list[dict] = self._load()
+        self.display: Callable = lambda x: x     # turns sim names into the names agents see
 
     # ------------------------------------------------------------------ file
     def _load(self) -> list[dict]:
@@ -172,6 +173,9 @@ class Memory:
 
     def prompt_brief(self) -> str:
         """Short text for the system prompt."""
+        return self.display(self._prompt_brief())
+
+    def _prompt_brief(self) -> str:
         if not self.past:
             return ("MEMORY: no earlier runs yet. Tools recall, what_did_i_do, last_failure and past_runs "
                     "read the shared memory of this run.")
@@ -208,7 +212,7 @@ class Memory:
             where = f"({p[0]:.2f}, {p[1]:.2f}, {p[2]:.2f})" if p else "?"
             who = f"held by {o['held_by']}" if o["held_by"] else f"at {where}"
             out.append(f"{o['name']}: {who}, seen by {o['seen_by'] or '-'} at {o['t']:.0f}s")
-        return out[:max_lines]
+        return [self.display(x) for x in out[:max_lines]]
 
     def _snap(self):
         if self.frame_clock is not None:

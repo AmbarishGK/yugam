@@ -128,12 +128,15 @@ class TeamHarness:
     last_result: object = None
     memory: Optional[Memory] = None
     scene: str = ""
+    title: str = "Yugam   two arms hand over a cube"
+    scene_note: str = ""
 
     def team(self, llms: dict, max_steps: int = 30, max_rounds: int = 80):
         from .team.runner import Team, team_prompt
         members = list(self.robots)
         agents = {n: Agent(llms[n], self.tools[n], self.robots[n], self.log, max_steps, name=n,
                            extra_prompt=team_prompt(n, members, self.robots[n].spec.base_xyz, self.roles.get(n, ""))
+                           + ("\n" + self.scene_note if self.scene_note else "")
                            + ("\n" + self.memory.prompt_brief() if self.memory else ""))
                   for n in members}
         return Team(agents, self.bus, self.board, self.log, max_rounds)
@@ -162,7 +165,7 @@ class TeamHarness:
                 text = {True: "SUCCESS  (checked by camera)", False: "FAILED", None: "NOT CHECKED"}[ok]
                 cams = w.record_cameras
                 path = compose(w.frames_by_cam[cams[0]], w.frames_by_cam.get(cams[1]), self.log.captions,
-                               str(self.log.dir / "demo"), title="Yugam   two arms hand over a cube",
+                               str(self.log.dir / "demo"), title=self.title,
                                subtitle=f"planner: {self.planner_label}   vision: {self.vision_label}",
                                arms=list(self.robots), result_text=text, success=ok,
                                memory_track=self.memory.timeline if self.memory else None)
@@ -171,6 +174,15 @@ class TeamHarness:
         w.close()
         self.log.close()
         return path
+
+
+CUBE_TASK = "Hand the red cube from A to B, and B puts it on the blue tray."
+CELL_TASK = ("Move the red part from station 1 to station 2: A picks it from the infeed conveyor and hands it "
+             "to B, and B loads it into the fixture.")
+CELL_NOTE = ("WORK CELL: this is an industrial cell with two stations. Station 1 (arm A) has the infeed "
+             "conveyor where parts arrive, and a reject_tray for bad parts. Station 2 (arm B) has the fixture "
+             "where parts must be loaded. Parts move between stations only by a handover in the zone between "
+             "the white lines. A part counts as done only when the cameras confirm it is in the fixture.")
 
 
 def make_team_llms(kind: str, members: list[str], roles: dict, settings: Settings,
@@ -189,15 +201,17 @@ def build_team(arms=("arm6", "arm6"), names=("A", "B"), *, gap: float = 0.75, se
                settings: Optional[Settings] = None, task_name: str = "handover", log: bool = True,
                quiet: bool = False, record: bool = True, chaos_drop: float = 0.0,
                roles: Optional[dict] = None, vision: str = "mock", polished: bool = False,
-               memory="auto") -> TeamHarness:
+               memory="auto", scene: str = "cubes") -> TeamHarness:
     """Two arms facing each other across a table, gap meters apart (base to base).
 
     vision: "mock" (offline stand in), "nebius" (real vision model) or "off".
     polished: record front and overhead cameras for the side by side demo video.
-    memory: "auto" (shared memory saved to runs/memory.json when logs are on), "off", or a file path."""
+    memory: "auto" (shared memory saved to runs/memory.json when logs are on), "off", or a file path.
+    scene: "cubes" (plain table) or "cell" (industrial cell: conveyor, part, fixture; same physics)."""
     import numpy as np
 
-    from .robot.sim_mujoco import MujocoWorld, handover_scene
+    from .names import NameMap, apply_names
+    from .robot.sim_mujoco import MujocoWorld, cell_scene, handover_scene
     from .team.bus import MessageBus, TeamBoard
     from .team.tools import add_team_tools
 
@@ -208,7 +222,10 @@ def build_team(arms=("arm6", "arm6"), names=("A", "B"), *, gap: float = 0.75, se
              load_arm(arms[1]).placed((gap, 0, 0), np.pi, names[1])]
     prefixes = [f"{n.lower()}_" for n in names]
     rec = (["front", "overhead"] if polished else "front") if record else None
-    world = MujocoWorld(list(zip(prefixes, specs)), handover_scene(seed=seed, gap=gap),
+    if scene not in ("cubes", "cell"):
+        raise ValueError("scene must be cubes or cell")
+    sc = cell_scene(seed=seed, gap=gap) if scene == "cell" else handover_scene(seed=seed, gap=gap)
+    world = MujocoWorld(list(zip(prefixes, specs)), sc,
                         chaos_drop=chaos_drop, record_camera=rec,
                         record_size=(640, 480) if polished else (480, 360))
     runlog = RunLog(settings.runs_dir, task_name, enabled=log, quiet=quiet)
@@ -233,10 +250,15 @@ def build_team(arms=("arm6", "arm6"), names=("A", "B"), *, gap: float = 0.75, se
         skills[n] = sk
         tools[n] = add_team_tools(build_tools(sk, default_policies()), n, sk, bus, board, hp)
         add_memory_tools(tools[n], n, mem, holding)
+        if sc.names:
+            apply_names(tools[n], NameMap(sc.names))
+    if sc.names:
+        mem.display = NameMap(sc.names).to_agent
     roles = roles or {names[0]: "giver", names[1]: "receiver"}
     return TeamHarness(world, robots, skills, tools, bus, board, runlog, settings, roles, hp,
                        vision_label=getattr(vlm, "label", "off") if vlm else "off", memory=mem,
-                       scene=f"handover {arms[0]},{arms[1]} seed {seed}")
+                       scene=f"{scene} {arms[0]},{arms[1]} seed {seed}", title=sc.title,
+                       scene_note=CELL_NOTE if scene == "cell" else "")
 
 
 def make_vision(kind: str, settings: Settings, truth_fn=None):

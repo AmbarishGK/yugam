@@ -127,15 +127,17 @@ def check_sim_and_video(r: Report, settings):
     r.section("3. Sim run, demo video and log folder")
     t0 = time.time()
     code = ("from yugam.harness import build_team\n"
-            "h = build_team(['arm6','arm6'], seed=1, quiet=True, log=False, record=False, vision='mock')\n"
-            "res = h.run('Hand the red cube from A to B, and B puts it on the blue tray.', llm='mock')\n"
+            "from yugam.harness import CELL_TASK\n"
+            "h = build_team(['arm6','arm6'], seed=1, quiet=True, log=False, record=False, vision='mock', "
+            "memory='off', scene='cell')\n"
+            "res = h.run(CELL_TASK, llm='mock')\n"
             "h.close(save_video=False)\nprint('RESULT', res.success)\n")
     root = str(Path(__file__).resolve().parent.parent)
     env = dict(os.environ, PYTHONPATH=root + os.pathsep + os.environ.get("PYTHONPATH", ""))
     try:
         p = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=600)
         if "RESULT True" in p.stdout:
-            r.ok(f"offline two arm handover works ({time.time() - t0:.0f} s)")
+            r.ok(f"offline industrial cell handover works ({time.time() - t0:.0f} s)")
         else:
             tail = (p.stderr or p.stdout).strip().splitlines()[-1:] or ["no output"]
             r.fail(f"offline two arm handover did not succeed ({tail[0][:140]})",

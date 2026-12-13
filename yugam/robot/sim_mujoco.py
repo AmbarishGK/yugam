@@ -84,6 +84,10 @@ class SceneConfig:
         CameraSpec("front", (1.15, 0.0, 0.65), (0, 1, 0, -0.45, 0, 0.89), 50),
         CameraSpec("side", (0.3, -1.0, 0.55), (1, 0, 0, 0, 0.45, 0.89), 55)])
     seed: int = 0
+    decor: list[str] = field(default_factory=list)   # extra look-only geoms (no collision), XML lines
+    table_rgba: Optional[str] = None                  # plain table color instead of the checker
+    names: dict = field(default_factory=dict)         # sim name -> name the agents see, e.g. red_cube -> red_part
+    title: str = "Yugam   two arms hand over a cube"
 
 
 def handover_scene(seed: int = 0, gap: float = 0.75) -> SceneConfig:
@@ -99,6 +103,59 @@ def handover_scene(seed: int = 0, gap: float = 0.75) -> SceneConfig:
                  CameraSpec("front", (mid, -1.25, 0.7), (1, 0, 0, 0, 0.45, 0.89), 50),
                  CameraSpec("side", (mid + 1.2, 0.9, 0.7), (-0.6, 0.8, 0, -0.35, -0.26, 0.9), 50)],
         seed=seed)
+
+
+def _vbox(name, pos, size, rgba) -> str:
+    """A box you can see but not touch (no collision). Grey and white only, so the color detector ignores it."""
+    return (f'    <geom name="{name}" type="box" pos="{_fmt(pos)}" size="{_fmt(size)}" rgba="{rgba}" '
+            f'contype="0" conaffinity="0"/>')
+
+
+def _vcyl(name, pos, r, half, rgba, axis="0 1 0") -> str:
+    return (f'    <geom name="{name}" type="cylinder" pos="{_fmt(pos)}" size="{r} {half}" zaxis="{axis}" '
+            f'rgba="{rgba}" contype="0" conaffinity="0"/>')
+
+
+CELL_NAMES = {"red_cube": "red_part", "green_cube": "green_part",
+              "blue_tray": "fixture", "purple_tray": "reject_tray"}
+
+
+def cell_scene(seed: int = 0, gap: float = 0.75) -> SceneConfig:
+    """Industrial cell: station 1 (arm A) takes parts off an infeed conveyor, hands them to
+    station 2 (arm B), which loads them into a fixture. Same physics as handover_scene, so it is
+    just as reliable; only the look and the names change."""
+    sc = handover_scene(seed, gap)
+    sc.trays[1].pos = (0.22, -0.31)     # reject tray just past the end of the conveyor
+    mid = gap / 2
+    fx, fy = sc.trays[0].pos            # fixture (blue tray) at station 2
+    rx, ry = sc.trays[1].pos            # reject tray (purple) at station 1
+    steel, dark, belt, white, roller = "0.55 0.57 0.6 1", "0.2 0.21 0.23 1", "0.13 0.13 0.14 1", \
+        "0.92 0.92 0.92 1", "0.7 0.72 0.75 1"
+    d = []
+    # infeed conveyor under the parts at station 1 (runs along y)
+    d.append(_vbox("conveyor_belt", (0.25, 0.06, 0.0006), (0.075, 0.25, 0.0006), belt))
+    for i, y in enumerate((-0.19, 0.31)):
+        d.append(_vcyl(f"conveyor_roller{i}", (0.25, y, 0.0), 0.012, 0.08, roller, "1 0 0"))
+    for i, x in enumerate((0.168, 0.332)):
+        d.append(_vbox(f"conveyor_rail{i}", (x, 0.06, 0.008), (0.006, 0.26, 0.008), steel))
+    # fixture walls around the blue nest at station 2
+    h = sc.trays[0].half + 0.012
+    for i, (dx, dy, sx, sy) in enumerate(((h, 0, 0.006, h), (-h, 0, 0.006, h), (0, h, h, 0.006), (0, -h, h, 0.006))):
+        d.append(_vbox(f"fixture_wall{i}", (fx + dx, fy + dy, 0.009), (sx, sy, 0.009), dark))
+    d.append(_vbox("fixture_plate", (fx, fy, 0.0005), (h + 0.02, h + 0.02, 0.0005), steel))
+    # reject tray rim at station 1
+    hr = sc.trays[1].half + 0.008
+    d.append(_vbox("reject_plate", (rx, ry, 0.0005), (hr + 0.01, hr + 0.01, 0.0005), dark))
+    # white floor lines marking the two stations and the handover zone between them
+    for i, x in enumerate((mid - 0.07, mid + 0.07)):
+        d.append(_vbox(f"zone_line{i}", (x, 0.0, 0.0004), (0.003, 0.45, 0.0004), white))
+    for i, (x, w) in enumerate(((-0.13, 0.0035), (gap + 0.13, 0.0035))):
+        d.append(_vbox(f"station_edge{i}", (x, 0.0, 0.0004), (w, 0.45, 0.0004), white))
+    sc.decor = d
+    sc.table_rgba = "0.42 0.44 0.47 1"
+    sc.names = dict(CELL_NAMES)
+    sc.title = "Yugam   industrial cell: part transfer"
+    return sc
 
 
 def _quat_from_R(R) -> np.ndarray:
@@ -225,6 +282,7 @@ def build_mjcf(arms: list[tuple[str, ArmSpec]], scene: SceneConfig, rng: np.rand
                              f'solref="0.01 1"/>')
 
     tc, th = scene.table_center, scene.table_half
+    table_look = f'rgba="{scene.table_rgba}"' if scene.table_rgba else 'material="table"'
     nl = "\n"
     xml = f"""<mujoco model="yugam">
   <compiler angle="radian" autolimits="true"/>
@@ -242,7 +300,8 @@ def build_mjcf(arms: list[tuple[str, ArmSpec]], scene: SceneConfig, rng: np.rand
   <worldbody>
     <light pos="0.3 0 1.6" dir="0.2 0.1 -1" directional="true" diffuse="0.45 0.45 0.45" specular="0.1 0.1 0.1"/>
     <geom name="floor" type="plane" size="3 3 0.1" pos="0 0 -0.75" rgba="0.3 0.3 0.32 1"/>
-    <geom name="table" type="box" pos="{tc[0]} {tc[1]} -0.02" size="{th[0]} {th[1]} 0.02" material="table"/>
+    <geom name="table" type="box" pos="{tc[0]} {tc[1]} -0.02" size="{th[0]} {th[1]} 0.02" {table_look}/>
+{nl.join(scene.decor)}
 {nl.join(cam_xml)}
 {nl.join(tray_xml)}
 {nl.join(zone_xml)}
