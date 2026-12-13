@@ -203,8 +203,9 @@ def main(argv=None) -> int:
         sp.add_argument("--max-steps", type=int, default=30)
         sp.add_argument("--no-video", action="store_true")
         sp.add_argument("--no-memory", action="store_true", help="do not read or save runs/memory.json")
-        sp.add_argument("--vision", default=None, choices=["mock", "nebius", "off"],
-                        help="vision model for second looks and recovery "
+        sp.add_argument("--vision", default=None, choices=["mock", "nebius", "cosmos", "off"],
+                        help="vision model for second looks and recovery; cosmos = NVIDIA Cosmos 3 "
+                             "Reasoner (needs COSMOS_BASE_URL or NVIDIA_API_KEY) "
                              "(default: mock with --llm mock, nebius with --llm nebius)")
 
     h = sub.add_parser("handover", help="two arms hand a cube over (main demo)")

@@ -228,6 +228,34 @@ def check_nebius(r: Report, settings, offline: bool):
                "check YUGAM_VLM_MODEL in .env, or run the demo with --vision mock")
 
 
+def check_cosmos(r: Report, settings, offline: bool):
+    """Only runs when Cosmos is set up in .env. Cosmos is optional, so nothing here is required."""
+    if not settings.cosmos_base_url:
+        return
+    r.section("5. Cosmos 3 Reasoner (optional vision model)")
+    r.ok(f"Cosmos endpoint {settings.cosmos_base_url}, model {settings.cosmos_model}")
+    if offline:
+        print("  --    skipped the live Cosmos call (--offline)")
+        return
+    try:
+        from .perception.vlm import CosmosVLM
+        from .robot.sim_mujoco import MujocoArm
+        from .robot.spec import load_arm
+        be = MujocoArm(load_arm("arm6"), record_camera=None)
+        frame = be.read_camera("front")
+        be.close()
+        ans = CosmosVLM(settings).check(frame, "there is a red cube on the table")
+        if ans["true"]:
+            r.ok("Cosmos sees the red cube in a sim picture")
+        else:
+            r.warn(f"Cosmos answered no: {ans['reason'][:80]!r}",
+                   "Cosmos may still work; if checks look wrong, use --vision nebius or --vision mock")
+    except Exception as e:  # noqa: BLE001
+        r.warn(f"Cosmos call failed: {str(e)[:160]}",
+               "check COSMOS_BASE_URL, COSMOS_MODEL and the key in .env. Cosmos is optional, "
+               "the demo works without it")
+
+
 def run(offline: bool = False, user_gl: str | None = None) -> int:
     from .config import Settings
     print("Yugam preflight: checking everything for the demo")
@@ -240,6 +268,7 @@ def run(offline: bool = False, user_gl: str | None = None) -> int:
     if check_render(r, user_gl):
         check_sim_and_video(r, settings)
     check_nebius(r, settings, offline)
+    check_cosmos(r, settings, offline)
     print()
     if r.failed:
         print("Not ready. Fix these:")

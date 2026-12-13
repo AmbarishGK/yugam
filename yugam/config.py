@@ -11,6 +11,9 @@ except Exception:  # python-dotenv is optional
     load_dotenv = None
 
 NEBIUS_BASE_URL = "https://api.tokenfactory.nebius.com/v1/"
+# NVIDIA's hosted API. Used for Cosmos only when COSMOS_BASE_URL is not set.
+NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1"
+COSMOS_MODEL = "nvidia/cosmos3-nano-reasoner"
 
 
 def _load_env():
@@ -34,6 +37,10 @@ class Settings:
     request_timeout: float = 90.0
     runs_dir: str = "runs"
     extra_headers: dict = field(default_factory=dict)
+    # optional Cosmos 3 Reasoner vision backend (--vision cosmos). Off unless you ask for it.
+    cosmos_base_url: str = ""
+    cosmos_api_key: str = ""
+    cosmos_model: str = COSMOS_MODEL
 
     @property
     def has_key(self) -> bool:
@@ -50,4 +57,7 @@ class Settings:
         s.temperature = float(os.getenv("YUGAM_TEMPERATURE", s.temperature))
         s.max_tokens = int(os.getenv("YUGAM_MAX_TOKENS", s.max_tokens))
         s.runs_dir = os.getenv("YUGAM_RUNS_DIR", s.runs_dir)
+        s.cosmos_api_key = os.getenv("COSMOS_API_KEY") or os.getenv("NVIDIA_API_KEY") or ""
+        s.cosmos_base_url = os.getenv("COSMOS_BASE_URL") or (NVIDIA_BASE_URL if s.cosmos_api_key else "")
+        s.cosmos_model = os.getenv("COSMOS_MODEL", s.cosmos_model)
         return s

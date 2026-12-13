@@ -108,7 +108,7 @@ yugam handover --llm nebius --model zai-org/GLM-5.4
 yugam video --llm nebius --chaos 0.5
 ```
 
-With `--llm nebius` the second look and the recovery use the real Nemotron vision model. With the offline planners they use the offline stand in. Pick either one with `--vision mock`, `--vision nebius` or `--vision off`.
+With `--llm nebius` the second look and the recovery use the real Nemotron vision model. With the offline planners they use the offline stand in. Pick one with `--vision mock`, `--vision nebius`, `--vision cosmos` or `--vision off`.
 
 Arms with a different number of joints work together too:
 
@@ -281,6 +281,20 @@ ROS 2: source your ROS 2 setup, then `build("my_arm.urdf", backend="ros2", hw_kw
 * **Track 2, industrial policies:** `yugam bench` gives success rates over seeds, arm types and drop rates. Plug a trained policy into `policies/` and compare it with the model planner on the same tasks.
 * **Track 3, humanoid benchmark:** not covered. The arm model, safety guard and agent loop could drive one humanoid arm, but there is no Unity link.
 
+## Optional: Cosmos 3 Reasoner as the vision model
+
+Nemotron on Nebius stays the default. If you want NVIDIA Cosmos 3 Reasoner (`nvidia/cosmos3-nano-reasoner`, a physical reasoning model) for the second look and the rescue checks instead, use `--vision cosmos`. It is not on Nebius Token Factory, so there are two ways to reach it:
+
+* **NVIDIA hosted API:** put `NVIDIA_API_KEY=` in `.env`. Yugam then uses NVIDIA's API at `https://integrate.api.nvidia.com/v1`. Note: NVIDIA's model page says the free hosted Reasoner endpoint will be removed on 2026-12-13, so it may not work on the day.
+* **Your own server on a Nebius GPU** (with your GPU credits): start NVIDIA's Cosmos Reasoner NIM container or vLLM on a Nebius VM, then put `COSMOS_BASE_URL=http://YOUR-VM-IP:8000/v1` in `.env`. Change `COSMOS_MODEL=` if your server uses another name (for example the 32B `nvidia/cosmos3-super-reasoner`).
+
+```bash
+yugam preflight                     # shows a "Cosmos" section when it is set up
+yugam handover --vision cosmos      # offline planners, Cosmos does the vision checks
+```
+
+Cosmos thinks first and then answers yes or no (`<think> ... </think> <answer> yes </answer>`). Yugam reads the answer and keeps the reasoning as the reason in the log. If Cosmos says no, the giver keeps holding the part, the same as with Nemotron.
+
 ## What is tested and what is not
 
 Tested here, in simulation:
@@ -293,10 +307,12 @@ Tested here, in simulation:
 * Memory: a run remembers where the cube ended (on the tray), and the next run loads it and puts it in the prompt. A broken memory file is ignored, not fatal.
 * The demo video and `yugam preflight`, including a wrong model name and a broken `MUJOCO_GL`, against a fake Nebius endpoint.
 * The Nebius client code with a fake endpoint, both with tool calling and with the JSON fallback.
+* The Cosmos backend against a fake OpenAI compatible server: it sends the camera picture, reads `<think>` and `<answer>`, and a full cell handover uses it for the second look.
 
 Not tested:
 
 * Real Nebius calls and model quality (no key was used while building). Model names may need a change.
+* A real Cosmos 3 Reasoner server (no NVIDIA key or Nebius GPU was used while building).
 * The real Nemotron vision model for the second look, recovery, pointing and checking. Offline, a stand in that reads the sim answers instead, so it is always right. The real model may be slower and sometimes wrong. If it says no, the giver keeps holding the cube, which is safe.
 * SO-101, ROS 2 and the LeRobot policy template on real robots.
 

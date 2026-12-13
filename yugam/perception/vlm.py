@@ -82,6 +82,65 @@ class VLMPerception:
         return f"nebius:{self.model}"
 
 
+def parse_reasoner_answer(text: str) -> dict:
+    """Read a yes / no answer from a reasoning model.
+    Cosmos answers like: <think> ... </think> <answer> yes </answer>. Some servers drop the tags,
+    or give JSON inside the answer. Returns {"true": bool or None, "reason": str}."""
+    import re
+    text = text or ""
+    think = re.search(r"<think>(.*?)</think>", text, re.S)
+    ans = re.search(r"<answer>(.*?)(?:</answer>|$)", text, re.S)
+    body = (ans.group(1) if ans else re.sub(r"<think>.*?</think>", "", text, flags=re.S)).strip()
+    obj = extract_json(body)
+    val = None
+    if obj and "true" in obj:
+        val = obj["true"]
+        if isinstance(val, str):
+            val = val.strip().lower() in ("true", "yes")
+    else:
+        first = re.findall(r"[a-z]+", body.lower())[:3]
+        if any(w in ("yes", "true") for w in first):
+            val = True
+        elif any(w in ("no", "false") for w in first):
+            val = False
+    reason = (obj or {}).get("reason") or (think.group(1).strip() if think else body)
+    return {"true": val, "reason": " ".join(str(reason).split())[:200]}
+
+
+class CosmosVLM(VLMPerception):
+    """NVIDIA Cosmos 3 Reasoner as the vision model (optional; Nemotron on Nebius stays the default).
+
+    It talks to any OpenAI compatible endpoint:
+    * NVIDIA's hosted API (COSMOS_API_KEY or NVIDIA_API_KEY), or
+    * your own server on a Nebius GPU (NIM container or vLLM), with COSMOS_BASE_URL.
+    It is a reasoning model, so it thinks first and then answers yes or no."""
+
+    def __init__(self, settings):
+        import dataclasses
+        from ..llm.client import NebiusClient
+        if not settings.cosmos_base_url:
+            raise RuntimeError("Cosmos is not set up. Put COSMOS_BASE_URL (your own server) or "
+                               "NVIDIA_API_KEY (NVIDIA hosted API) in .env, or use --vision mock.")
+        s = dataclasses.replace(settings, base_url=settings.cosmos_base_url,
+                                api_key=settings.cosmos_api_key or "not-used")
+        super().__init__(NebiusClient(s, model=settings.cosmos_model), settings.cosmos_model)
+
+    def check(self, frame: CameraFrame, statement: str, truth: Optional[bool] = None,
+              around=None) -> dict:
+        rgb = crop_around(frame, around) if around is not None else frame.rgb
+        prompt = (f"This is a camera picture from a robot work cell. Is this statement true: \"{statement}\"? "
+                  "Answer the question in the following format: <think>\nyour reasoning\n</think>\n\n"
+                  "<answer>\nyes or no\n</answer>.")
+        text = self.client.ask_image(rgb, prompt, model=self.model, max_tokens=1500)
+        a = parse_reasoner_answer(text)
+        return {"true": bool(a["true"]), "confidence": None if a["true"] is None else 0.8,
+                "reason": a["reason"] or "no answer", "by": self.label}
+
+    @property
+    def label(self) -> str:
+        return f"cosmos:{self.model}"
+
+
 def crop_around(frame: CameraFrame, point, half: int = 140) -> np.ndarray:
     """Zoom the image around a world point (helps a vision model look at the right spot)."""
     from PIL import Image

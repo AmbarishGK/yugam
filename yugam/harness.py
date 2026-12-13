@@ -262,7 +262,8 @@ def build_team(arms=("arm6", "arm6"), names=("A", "B"), *, gap: float = 0.75, se
 
 
 def make_vision(kind: str, settings: Settings, truth_fn=None):
-    """The vision model used for second looks and rescue: offline stand in, Nebius, or none."""
+    """The vision model used for second looks and rescue: offline stand in, Nebius (Nemotron),
+    Cosmos 3 Reasoner (optional), or none."""
     if kind in (None, "off", "none"):
         return None
     if kind == "mock":
@@ -272,4 +273,7 @@ def make_vision(kind: str, settings: Settings, truth_fn=None):
         from .llm.client import NebiusClient
         from .perception.vlm import VLMPerception
         return VLMPerception(NebiusClient(settings, model=settings.vlm_model), settings.vlm_model)
-    raise ValueError(f"unknown vision '{kind}' (use mock, nebius or off)")
+    if kind == "cosmos":
+        from .perception.vlm import CosmosVLM
+        return CosmosVLM(settings)
+    raise ValueError(f"unknown vision '{kind}' (use mock, nebius, cosmos or off)")
