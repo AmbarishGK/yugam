@@ -60,12 +60,26 @@ def add_team_tools(reg: ToolRegistry, me: str, skills: Skills, bus: MessageBus, 
             f"{[round(x, 3) for x in handover_point]} so another arm can take it.",
             _obj({}), lambda: skills.present())
     reg.add("receive",
-            "Receiver: find the object another arm is holding (with the cameras), reach it from the side "
-            "and close your gripper on it. Returns ok=true if you now hold it.",
+            "Receiver: find the object another arm is holding with YOUR OWN camera view (do not use positions "
+            "from messages), reach its center from the side with fingers turned 90 degrees to the giver's, "
+            "and close. Returns ok=true if you now hold it.",
             _obj({"object_name": {"type": "string"}}, ["object_name"]),
             lambda object_name: skills.receive(object_name))
+    def check_partner_grip(object_name: str, partner: Optional[str] = None):
+        name = partner or (others[0] if others else None)
+        if name not in board.robots:
+            return {"ok": False, "message": f"unknown arm '{name}'"}
+        return skills.cube_in_gripper(object_name, board.robots[name])
+
+    reg.add("check_partner_grip",
+            "Giver: use the fixed cameras to check that the object is really between the other arm's fingers. "
+            "Call this after the receiver says it has the object and before you let go. Do not release if "
+            "in_gripper is false.",
+            _obj({"object_name": {"type": "string"}, "partner": {"type": "string", "enum": others}},
+                 ["object_name"]),
+            check_partner_grip)
     reg.add("release_and_retreat",
             "Open your gripper and move back a little. Giver: only do this after the receiver says it holds "
-            "the object.",
+            "the object AND check_partner_grip says in_gripper is true.",
             _obj({}), lambda: skills.release_and_retreat())
     return reg

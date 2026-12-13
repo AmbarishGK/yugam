@@ -94,14 +94,26 @@ class MockGiver(_Scripted):
         if p == "after_wait":
             text = str(r.get("text", "")).lower()
             if r.get("ok") and text.startswith("got it"):
-                self.phase = "after_release"
-                return self._call("release_and_retreat", "My partner has it. Letting go.")
+                self.phase = "after_check"
+                return self._call("check_partner_grip", "My partner says it has it. Checking with the cameras first.",
+                                  object_name=obj, partner=self.partner)
             if r.get("ok") and "retry" in text:
                 self.phase = "wait_got"
                 return self._call("present", "Presenting again.")
             self.phase = "done"
             return self._call("finish", "No good answer, stopping while still holding it.", success=False,
                               summary=f"handover not confirmed: {r.get('text') or r.get('message')}")
+        if p == "after_check":
+            if not r.get("in_gripper"):
+                self.phase = "refused"
+                return self._call("send_message", "The cameras do not confirm it, I keep holding.", to=self.partner,
+                                  text=f"cameras do not show the {obj} in your gripper, I am NOT letting go")
+            self.phase = "after_release"
+            return self._call("release_and_retreat", "The cameras confirm it. Letting go.")
+        if p == "refused":
+            self.phase = "done"
+            return self._call("finish", "Stopping while still holding it.", success=False,
+                              summary="partner said it had the object, but the cameras did not confirm it")
         if p == "after_release":
             self.phase = "home"
             return self._call("send_message", "Telling my partner it can move.", to=self.partner,

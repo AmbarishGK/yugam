@@ -300,4 +300,24 @@ class Skills:
             r = rb.home()
         return {"ok": True, "message": f"released {before or 'nothing'} and moved back", "moved_back": r.ok}
 
+    def cube_in_gripper(self, object_name: str, other_robot) -> dict:
+        """Camera check, not finger width: is the object between the fingers of other_robot?
+        The fixed cameras find the object center; we put it in the other arm's tool frame and
+        check it sits between the fingertips and the fingers are closed to about its size."""
+        seen = self.locate_3d(object_name)
+        if not seen.get("ok"):
+            return {"ok": True, "in_gripper": False, "message": seen.get("message")}
+        T = other_robot.kin.fk(other_robot.joints())
+        p = np.linalg.inv(T) @ np.append(np.asarray(seen["position_m"], float), 1.0)
+        width = other_robot.backend.gripper_width()
+        size = float(min(seen["size_m"])) if seen.get("size_m") else 0.04
+        between = abs(p[0]) < 0.025 and abs(p[1]) < width / 2 + 0.01 and abs(p[2]) < 0.03
+        closed_on_it = 0.5 * size < width < 1.5 * size + 0.01
+        ok = bool(between and closed_on_it)
+        return {"ok": True, "in_gripper": ok,
+                "message": (f"camera sees {object_name} between {other_robot.spec.name}'s fingers" if ok else
+                            f"camera does NOT see {object_name} held by {other_robot.spec.name}"),
+                "offset_in_their_gripper_m": [round(float(x), 3) for x in p[:3]],
+                "their_finger_gap_m": round(width, 3)}
+
     handover_point = (0.375, 0.0, 0.22)

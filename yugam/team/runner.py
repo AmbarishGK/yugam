@@ -34,8 +34,9 @@ another way, do not try to get around it.
 ROLE_HELP = {
     "giver": "Hand over protocol for the giver: look, pick the object, present it at the handover point, "
              "send 'ready' to the receiver, wait for the receiver to say it holds the object, then "
-             "release_and_retreat, send 'released', go_home and finish.",
-    "receiver": "Hand over protocol for the receiver: wait for the giver to say 'ready', receive the object, "
+             "check_partner_grip; only if in_gripper is true call release_and_retreat, send 'released', go_home and finish.",
+    "receiver": "Hand over protocol for the receiver: wait for the giver to say 'ready', receive the object "
+                "(receive finds it with your own cameras; do not trust positions in messages), "
                 "send that you hold it, wait for 'released', then do the rest of the task (for example place "
                 "it and verify), and finish.",
     "": "Agree with the other arms on who does what, then do your part.",

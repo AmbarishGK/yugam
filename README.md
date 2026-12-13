@@ -2,7 +2,7 @@
 
 Yugam is an agentic harness for robot arms. A language model plans, calls tools, looks through cameras, and checks its own work. Every move goes through a safety guard before it reaches the robot.
 
-The main demo: **two arms that talk to each other and hand a cube over.** Arm A picks the cube and holds it out. It tells arm B where it is. Arm B finds the cube with the cameras, takes it, says "got it", and only then does A let go. B puts the cube on a tray and checks with the camera that it landed.
+The main demo: **two arms that talk to each other and hand a cube over.** Arm A picks the cube and holds it out. It tells arm B where it is. Arm B finds the cube with its own camera view, takes it and says "got it". A then checks with the cameras that the cube is really between B's fingers, and only then lets go. B puts the cube on a tray and checks with the camera that it landed.
 
 ![handover](docs/handover.png)
 
@@ -59,6 +59,7 @@ You will see each arm think, call tools and send messages:
 [A] [tool] send_message({"to": "B", "text": "ready: I am holding the red_cube at the handover point, take it", ...})
 [B] [tool] receive({"object_name": "red_cube"})
 [B] [tool] send_message({"to": "A", "text": "got it: I am holding the red_cube, you can let go"})
+[A] [tool] check_partner_grip({"object_name": "red_cube", "partner": "B"})
 [A] [tool] release_and_retreat({})
 [B] [tool] verify({"object_name": "red_cube", "target": "blue_tray"})
 [team done] success=True (camera checked)
@@ -135,7 +136,12 @@ Tools each arm can call:
 
 * Looking: `look`, `locate`, `locate_3d`, `describe_scene`, `verify`, `get_robot_info`
 * Doing: `pick`, `place`, `move_to`, `move_joints`, `open_gripper`, `close_gripper`, `go_home`, `run_policy`
-* Team: `send_message`, `wait_for_message`, `team_status`, `present`, `receive`, `release_and_retreat`
+* Team: `send_message`, `wait_for_message`, `team_status`, `present`, `receive`, `check_partner_grip`, `release_and_retreat`
+
+Two handover rules come from testing:
+
+* The receiver always finds the cube with its own cameras. It does not trust a position sent in a message. (In a separate test, trusting a position that was 3 cm off worked 5 of 20 times. Checking with its own cameras worked 18 of 20.)
+* The giver lets go only after a camera check that the cube is between the receiver's fingers. Finger width alone is not proof, because fingers can stop at a similar width when they touch the other gripper. The receiver grasps the cube center with its fingers turned 90 degrees from the giver's.
 * `finish`
 
 All positions are in meters in one world frame. Arm A's base is the origin. x points from A toward B, z points up, and the table top is z = 0.
@@ -158,7 +164,7 @@ yugam/
   policies/             learned or scripted policies (wave, LeRobot template)
   harness.py            builds everything for one arm or a team
   cli.py                the yugam command
-tests/                  23 tests, all run offline
+tests/                  all tests run offline
 ```
 
 ## Use it in your own code
@@ -212,7 +218,7 @@ Tested here, in simulation:
 
 * Inverse kinematics on all presets, URDF round trip, safety guard rules.
 * One arm: pick and place, sorting, stacking on 3 to 7 joint arms, verified by the camera.
-* Two arms: handover passes on every combination tried (arm6 with arm6, arm4 with arm7, arm5 with arm6, arm7 with arm7, and more, several seeds each). If the receiver fails, the giver keeps holding the cube.
+* Two arms: handover passes on every combination tried (arm6 with arm6, arm4 with arm7, arm5 with arm6, arm7 with arm7, and more, several seeds each). If the receiver fails, or says it has the cube when it does not, the giver keeps holding the cube.
 * The Nebius client code with a fake endpoint, both with tool calling and with the JSON fallback.
 
 Not tested:
